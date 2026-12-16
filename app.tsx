@@ -103,8 +103,9 @@ function MarathonSetupPage() {
     setActionError(null);
     setElevateNote(null);
     try {
+      const trimmedKey = apiKey.trim();
       await rpc.call("setup_run", {
-        apiKey: apiKey.trim() || undefined,
+        ...(trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
         forceReinstall,
       });
       setApiKey("");

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-marathon-setup",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "One-click AI Marathon setup for BB: installs OpenCode, native OS sandbox (Codex Sandbox), auto-mode reviewer, and recommended BB plugins. Safe to uninstall afterwards.",
   "keywords": [
@@ -13,8 +13,18 @@
     "bb": ">=0.52",
     "bbPluginSdk": ">=0.6.255"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/toolittlecakes/bb-plugin-marathon-setup.git"
+  },
   "files": [
     "dist",
+    "server.ts",
+    "app.tsx",
+    "src",
+    "components",
+    "lib",
+    "tsconfig.json",
     "skills",
     "icon.svg",
     "PLUGIN_OVERVIEW.md",
@@ -43,8 +53,6 @@
     "category": "agents-and-providers"
   },
   "dependencies": {
-    "@radix-ui/react-checkbox": "^1.4.2",
-    "@radix-ui/react-slot": "^1.5.1",
     "zod": "^4.6.5"
   },
   "devDependencies": {

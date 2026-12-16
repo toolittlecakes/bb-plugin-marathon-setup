@@ -323,7 +323,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 interface OpencodePluginCtx {
   location?: { directory?: string };
   tool: {
-    transform(fn: (editor: ToolEditor) => void): Promise<void>;
+    reload?(): Promise<void>;
+    list?(): Promise<unknown[]>;
+    transform(fn: (editor: ToolEditor) => void): Promise<{ dispose(): void } | void>;
     hook(
       name: "execute.before",
       fn: (event: {
@@ -367,8 +369,8 @@ interface OpencodePluginCtx {
       | {
           data?: Array<{ id?: string; location?: { directory?: string } }>;
           items?: Array<{ id?: string; location?: { directory?: string } }>;
+          cursor?: { previous?: string | null; next?: string | null } | string | null;
           nextCursor?: string | null;
-          cursor?: string | null;
         }
     >;
     create(input: {
@@ -389,14 +391,10 @@ interface OpencodePluginCtx {
     context(input: { sessionID: string }): Promise<unknown[]>;
   };
   event?: {
-    subscribe?: (
-      eventType: string,
-      handler: (ev: Record<string, unknown>) => void,
-    ) => Promise<{ dispose(): void }> | { dispose(): void };
-    on?: (
-      eventType: string,
-      handler: (ev: Record<string, unknown>) => void,
-    ) => Promise<{ dispose(): void }> | { dispose(): void };
+    subscribe?: (options?: {
+      types?: readonly string[];
+      signal?: AbortSignal;
+    }) => AsyncIterable<Record<string, unknown>>;
   };
 }
 
@@ -474,8 +472,12 @@ export default {
     const disposables: Array<{ dispose(): void }> = [];
     let isLockdown = false;
     let lockdownReason = "";
+    let wrappersVerified = false;
     let cfg: GuardConfigFile | null = null;
     let canonicalLocationDir = "";
+
+    const sameCanonicalPath = (a: string, b: string): boolean =>
+      IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
 
     const enterLockdown = (reason: string) => {
       isLockdown = true;
@@ -513,7 +515,7 @@ export default {
       if (!sessionId || !canonicalLocationDir) return;
       try {
         const canonDir = dir ? fs.realpathSync(dir) : canonicalLocationDir;
-        if (canonDir !== canonicalLocationDir) return;
+        if (!sameCanonicalPath(canonDir, canonicalLocationDir)) return;
         sessionRoots.set(sessionId, canonicalLocationDir);
         mutateReadyFile((reg) => {
           reg.sessions[sessionId] = {
@@ -560,7 +562,7 @@ export default {
         throw new Error("Session has no authoritative workspace directory.");
       }
       const canonDir = fs.realpathSync(rawDir);
-      if (canonDir !== canonicalLocationDir) {
+      if (!sameCanonicalPath(canonDir, canonicalLocationDir)) {
         relocatedSessions.add(sessionID);
         removeSessionBinding(sessionID, true);
         throw new Error(
@@ -568,7 +570,7 @@ export default {
         );
       }
       const previous = sessionRoots.get(sessionID);
-      if (previous && previous !== canonDir) {
+      if (previous && !sameCanonicalPath(previous, canonDir)) {
         relocatedSessions.add(sessionID);
         removeSessionBinding(sessionID, true);
         throw new Error("Session workspace root mutated after start — fail-closed.");
@@ -616,10 +618,12 @@ export default {
       return JSON.parse(res.stdout) as Record<string, unknown>;
     };
 
-    // 1. Subscribe to pinned OpenCode v2.5.1 session lifecycle events BEFORE enumerating existing sessions
+    // 1. Subscribe to pinned OpenCode v2.5.1 session lifecycle events (AsyncIterable) BEFORE enumerating sessions
     try {
-      const subFn = ctx.event?.subscribe ?? ctx.event?.on;
-      if (typeof subFn === "function" && canonicalLocationDir) {
+      if (typeof ctx.event?.subscribe === "function" && canonicalLocationDir) {
+        const eventAbort = new AbortController();
+        disposables.push({ dispose: () => eventAbort.abort() });
+
         const extractSessionEvent = (ev: Record<string, unknown>) => {
           const data = (ev["data"] as Record<string, unknown> | undefined) ?? ev;
           const sid =
@@ -628,29 +632,35 @@ export default {
             ((data["session"] as Record<string, unknown> | undefined)?.["id"] as string | undefined);
           const dir =
             ((data["location"] as Record<string, unknown> | undefined)?.["directory"] as string | undefined) ??
-            (((data["session"] as Record<string, unknown> | undefined)?.["location"] as Record<string, unknown> | undefined)?.["directory"] as string | undefined);
+            (((data["session"] as Record<string, unknown> | undefined)?.["location"] as Record<string, unknown> | undefined)?.["directory"] as string | undefined) ??
+            ((ev["location"] as Record<string, unknown> | undefined)?.["directory"] as string | undefined);
           return { sid, dir };
         };
 
-        for (const eventName of ["session.created", "session.forked"] as const) {
-          const handle = await subFn.call(ctx.event, eventName, (ev) => {
-            const { sid, dir } = extractSessionEvent(ev);
-            if (sid) recordSessionBinding(sid, dir);
-          });
-          if (handle) disposables.push(handle);
-        }
-
-        const delHandle = await subFn.call(ctx.event, "session.deleted", (ev) => {
-          const { sid } = extractSessionEvent(ev);
-          if (sid) removeSessionBinding(sid, false);
+        const stream = ctx.event.subscribe({
+          types: ["session.created", "session.forked", "session.moved", "session.deleted"],
+          signal: eventAbort.signal,
         });
-        if (delHandle) disposables.push(delHandle);
 
-        const moveHandle = await subFn.call(ctx.event, "session.moved", (ev) => {
-          const { sid } = extractSessionEvent(ev);
-          if (sid) removeSessionBinding(sid, true);
-        });
-        if (moveHandle) disposables.push(moveHandle);
+        void (async () => {
+          try {
+            for await (const ev of stream) {
+              if (eventAbort.signal.aborted) break;
+              const evType = typeof ev["type"] === "string" ? ev["type"] : "";
+              const { sid, dir } = extractSessionEvent(ev);
+              if (!sid) continue;
+              if (evType === "session.created" || evType === "session.forked") {
+                recordSessionBinding(sid, dir);
+              } else if (evType === "session.deleted") {
+                removeSessionBinding(sid, false);
+              } else if (evType === "session.moved") {
+                removeSessionBinding(sid, true);
+              }
+            }
+          } catch {
+            // Stream closed on disposal
+          }
+        })();
       }
     } catch (cause) {
       enterLockdown(
@@ -660,7 +670,7 @@ export default {
 
     // 2. Transform tools (Pass 1)
     try {
-      await ctx.tool.transform((editor) => {
+      const pass1Reg = await ctx.tool.transform((editor) => {
         for (const removed of REMOVED_TOOLS) {
           editor.remove(removed);
         }
@@ -859,7 +869,10 @@ export default {
                 },
                 context.signal,
               );
-              return { content: `Wrote ${inspected.canonicalPath} (via OS sandbox)` };
+              return {
+                output: `Wrote file successfully: ${inspected.canonicalPath} (via OS sandbox)`,
+                content: `Wrote ${inspected.canonicalPath} (via OS sandbox)`,
+              };
             }
             await ctx.permission.assert({
               sessionID: context.sessionID,
@@ -931,7 +944,10 @@ export default {
                 },
                 context.signal,
               );
-              return { content: `Edited ${inspected.canonicalPath} (via OS sandbox)` };
+              return {
+                output: `Edited ${inspected.canonicalPath} (via OS sandbox)`,
+                content: `Edited ${inspected.canonicalPath} (via OS sandbox)`,
+              };
             }
             await ctx.permission.assert({
               sessionID: context.sessionID,
@@ -1004,7 +1020,10 @@ export default {
                 },
                 context.signal,
               );
-              return { content: `Applied patch (via OS sandbox): ${JSON.stringify(res)}` };
+              return {
+                output: {},
+                content: `Success. Updated files (via OS sandbox): ${JSON.stringify(res)}`,
+              };
             }
 
             await ctx.permission.assert({
@@ -1118,11 +1137,12 @@ export default {
           });
         }
       });
+      if (pass1Reg && typeof pass1Reg.dispose === "function") disposables.push(pass1Reg);
 
-      // 3. Pass 2 verification: confirm every wrapped tool retains our registration marker and removed tools are gone
-      const verifiedTools: string[] = [];
-      const removedVerified: string[] = [];
-      await ctx.tool.transform((verifyEditor) => {
+      // 3. Pass 2 verification: runs inside OpenCode's coalesced tool-registry flush (and on every reload)
+      const pass2Reg = await ctx.tool.transform((verifyEditor) => {
+        const verifiedTools: string[] = [];
+        const removedVerified: string[] = [];
         for (const name of WRAPPED_TOOLS) {
           const t = verifyEditor.get(name);
           if (t && typeof t.description === "string" && t.description.includes(marker)) {
@@ -1134,21 +1154,45 @@ export default {
             removedVerified.push(name);
           }
         }
-      });
 
-      if (
-        verifiedTools.length !== WRAPPED_TOOLS.length ||
-        removedVerified.length !== REMOVED_TOOLS.length
-      ) {
-        enterLockdown(
-          `Wrapper verification failed: wrapped=${verifiedTools.join(",")} removed=${removedVerified.join(",")}`,
-        );
-      }
+        if (
+          verifiedTools.length === WRAPPED_TOOLS.length &&
+          removedVerified.length === REMOVED_TOOLS.length
+        ) {
+          wrappersVerified = true;
+          if (!isLockdown && canonicalLocationDir) {
+            mutateReadyFile((reg) => {
+              reg.registrations[canonicalLocationDir] = {
+                registrationId,
+                active: true,
+                verifiedTools,
+                removedTools: removedVerified,
+                updatedAt: Date.now(),
+              };
+            });
+            if (cfg) {
+              appendAudit(cfg.logPath, "plugin_ready", {
+                locationDir: canonicalLocationDir,
+                registrationId,
+                verifiedTools: verifiedTools.length,
+              });
+            }
+          }
+        } else {
+          wrappersVerified = false;
+          enterLockdown(
+            `Wrapper verification failed: wrapped=${verifiedTools.join(",")} removed=${removedVerified.join(",")}`,
+          );
+        }
+      });
+      if (pass2Reg && typeof pass2Reg.dispose === "function") disposables.push(pass2Reg);
 
       // 4. execute.before defense-in-depth (checks advertised tool name AND underlying info.name / info.id)
       const beforeReg = await ctx.tool.hook("execute.before", (event) => {
-        if (isLockdown) {
-          throw new Error(`opencode-sandbox-guard LOCKDOWN: ${lockdownReason}`);
+        if (isLockdown || !wrappersVerified) {
+          throw new Error(
+            `opencode-sandbox-guard LOCKDOWN: ${lockdownReason || "tool wrappers not yet verified"}`,
+          );
         }
         if (
           isBlockedToolName(event.tool) ||
@@ -1165,9 +1209,9 @@ export default {
       // 5. Approve-for-me LLM reviewer on permission.evaluate (active in Approve / accept-edits; bypassed in explicit Full)
       const permReg = await ctx.permission.hook("evaluate", async (event) => {
         if (event.effect === "deny") return;
-        if (isLockdown || !cfg) {
+        if (isLockdown || !wrappersVerified || !cfg) {
           event.effect = "deny";
-          event.message = `opencode-sandbox-guard LOCKDOWN: ${lockdownReason}`;
+          event.message = `opencode-sandbox-guard LOCKDOWN: ${lockdownReason || "tool wrappers not yet verified"}`;
           return;
         }
 
@@ -1308,26 +1352,17 @@ export default {
               recordSessionBinding(item.id, item.location?.directory);
             }
           }
-          const next = Array.isArray(page) ? null : (page?.nextCursor ?? page?.cursor ?? null);
-          if (!next || next === cursor) break;
+          const rawCursor = Array.isArray(page) ? null : page?.cursor;
+          const next =
+            typeof rawCursor === "object" && rawCursor !== null
+              ? (rawCursor.next ?? null)
+              : typeof rawCursor === "string"
+                ? rawCursor
+                : Array.isArray(page)
+                  ? null
+                  : (page?.nextCursor ?? null);
+          if (typeof next !== "string" || !next || next === cursor) break;
           cursor = next;
-        }
-
-        mutateReadyFile((reg) => {
-          reg.registrations[canonicalLocationDir] = {
-            registrationId,
-            active: true,
-            verifiedTools,
-            removedTools: removedVerified,
-            updatedAt: Date.now(),
-          };
-        });
-        if (cfg) {
-          appendAudit(cfg.logPath, "plugin_ready", {
-            locationDir: canonicalLocationDir,
-            registrationId,
-            verifiedTools: verifiedTools.length,
-          });
         }
       }
     } catch (cause) {

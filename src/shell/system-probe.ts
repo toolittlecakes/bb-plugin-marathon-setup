@@ -232,8 +232,18 @@ export async function probeSetupStatus(
   try {
     const acpSettings = await bb.sdk.plugins.getSettings({ pluginId: "provider-acp" });
     const rawAgents = (acpSettings.values as Record<string, unknown> | undefined)?.["customAgents"];
-    if (typeof rawAgents === "string" && rawAgents.includes(paths.launcherPath)) {
-      launcherConfigured = true;
+    if (typeof rawAgents === "string" && rawAgents.trim().length > 0) {
+      const parsed: unknown = JSON.parse(rawAgents);
+      if (Array.isArray(parsed)) {
+        launcherConfigured = parsed.some(
+          (entry) =>
+            Boolean(entry) &&
+            typeof entry === "object" &&
+            (entry as Record<string, unknown>)["id"] === "opencode" &&
+            Array.isArray((entry as Record<string, unknown>)["args"]) &&
+            ((entry as Record<string, unknown>)["args"] as unknown[]).includes(paths.launcherPath),
+        );
+      }
     }
   } catch (cause) {
     bb.log.warn(`provider-acp settings probe failed: ${String(cause)}`);
@@ -259,12 +269,15 @@ export async function probeSetupStatus(
 
   const missingPluginIds: string[] = [];
   let marathonPluginsEnabled = 0;
+  let marathonPluginsTotal: number = MARATHON_BUILTIN_PLUGINS.length;
   try {
     const pluginList = await bb.sdk.plugins.list();
     const enabledById = new Map(
       pluginList.plugins.map((entry) => [entry.id, entry.enabled]),
     );
-    for (const id of MARATHON_BUILTIN_PLUGINS) {
+    const availableIds = MARATHON_BUILTIN_PLUGINS.filter((id) => enabledById.has(id));
+    marathonPluginsTotal = availableIds.length > 0 ? availableIds.length : MARATHON_BUILTIN_PLUGINS.length;
+    for (const id of availableIds) {
       if (enabledById.get(id) === true) {
         marathonPluginsEnabled += 1;
       } else {
@@ -322,7 +335,7 @@ export async function probeSetupStatus(
       defaultProviderIsOpencode,
       personalProjectFound,
       marathonPluginsEnabled,
-      marathonPluginsTotal: MARATHON_BUILTIN_PLUGINS.length,
+      marathonPluginsTotal,
       missingPluginIds,
     },
     readyForChat,

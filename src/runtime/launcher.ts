@@ -184,7 +184,12 @@ function verifySessionReady(
       reason: `Session ${sessionId} was relocated outside its authorized workspace.`,
     };
   }
-  if (expectedCwd && binding.locationDir !== expectedCwd) {
+  if (
+    expectedCwd &&
+    (process.platform === "win32"
+      ? binding.locationDir.toLowerCase() !== expectedCwd.toLowerCase()
+      : binding.locationDir !== expectedCwd)
+  ) {
     return {
       ok: false,
       reason: `Session ${sessionId} location (${binding.locationDir}) does not match requested ACP cwd (${expectedCwd}).`,
@@ -469,7 +474,7 @@ async function main(): Promise<void> {
 if (import.meta.main) {
   main().catch((cause) => {
     process.stderr.write(
-      `[bb-sandbox-launcher] fatal: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+      `[opencode-sandbox-launcher] fatal: ${cause instanceof Error ? cause.message : String(cause)}\n`,
     );
     process.exit(1);
   });
