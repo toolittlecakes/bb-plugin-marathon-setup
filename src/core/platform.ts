@@ -170,7 +170,7 @@ export function resolveInstallPaths(
     localBinDir,
     platform === "win32" ? "opencode.exe" : "opencode",
   );
-  const sandboxRootDir = p.join(homeDir, ".bb-sandbox");
+  const sandboxRootDir = p.join(homeDir, ".opencode-sandbox");
   const codexDir = p.join(sandboxRootDir, "codex");
   const codexBin = p.join(
     codexDir,

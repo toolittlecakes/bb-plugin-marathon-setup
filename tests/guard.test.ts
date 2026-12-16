@@ -9,6 +9,7 @@ import {
   extractPatchPaths,
   extractSanitizedTranscriptV2,
   inspectPathCanonical,
+  isExplicitFullAccessSession,
   isProtectedWorkspaceMutationPath,
   isSensitiveCanonicalPath,
   parseStrictReviewerVerdict,
@@ -100,8 +101,8 @@ describe("security core invariants", () => {
       HOME: "/home/u",
       OPENCODE_API_KEY: "sk-secret",
       OPENCODE_CONFIG_CONTENT: "{}",
-      BB_GUARD_LAUNCH_NONCE: "nonce123",
-      BB_GUARD_READY_FILE: "/tmp/ready",
+      OPENCODE_GUARD_LAUNCH_NONCE: "nonce123",
+      OPENCODE_GUARD_READY_FILE: "/tmp/ready",
       BUN_BE_BUN: "1",
       AWS_SECRET_ACCESS_KEY: "aws-secret",
       MY_CUSTOM_TOKEN: "tok",
@@ -109,7 +110,7 @@ describe("security core invariants", () => {
     expect(clean["PATH"]).toBe("/usr/bin");
     expect(clean["OPENCODE_API_KEY"]).toBeUndefined();
     expect(clean["OPENCODE_CONFIG_CONTENT"]).toBeUndefined();
-    expect(clean["BB_GUARD_LAUNCH_NONCE"]).toBeUndefined();
+    expect(clean["OPENCODE_GUARD_LAUNCH_NONCE"]).toBeUndefined();
     expect(clean["BUN_BE_BUN"]).toBeUndefined();
     expect(clean["AWS_SECRET_ACCESS_KEY"]).toBeUndefined();
     expect(clean["MY_CUSTOM_TOKEN"]).toBeUndefined();
@@ -158,64 +159,57 @@ describe("security core invariants", () => {
     expect(parsed.formatted).not.toContain("Automated synthetic message");
   });
 
-  test("enforces exact OpenCode v2.5.1 MCP names, default-review policy, and child-session ban", () => {
+  test("distinguishes BB Approve (accept-edits) / standalone from explicit BB Full mode", () => {
+    expect(isExplicitFullAccessSession(undefined)).toBe(false);
+    expect(isExplicitFullAccessSession([])).toBe(false);
     expect(
-      classifyActionPolicy({ action: "execute", isChildSession: false, isLockdown: false }).kind,
-    ).toBe("deny");
+      isExplicitFullAccessSession([
+        { action: "edit", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "ask" },
+        { action: "webfetch", resource: "*", effect: "ask" },
+        { action: "external_directory", resource: "*", effect: "ask" },
+      ]),
+    ).toBe(false);
     expect(
-      classifyActionPolicy({
-        action: "bb-bridge_update_environment_directory",
-        isChildSession: false,
-        isLockdown: false,
-      }).kind,
-    ).toBe("deny");
-    expect(
-      classifyActionPolicy({
-        action: "bb-bridge_AskUserQuestion",
-        isChildSession: false,
-        isLockdown: false,
-      }).kind,
-    ).toBe("allow");
-    expect(
-      classifyActionPolicy({
-        action: "bb-bridge_bb_call_tool",
-        isChildSession: false,
-        isLockdown: false,
-      }).kind,
-    ).toBe("review");
-    expect(
-      classifyActionPolicy({
-        action: "websearch",
-        isChildSession: false,
-        isLockdown: false,
-      }).kind,
-    ).toBe("review");
-    expect(
-      classifyActionPolicy({
-        action: "bb-bridge_bb_call_tool",
-        isChildSession: true,
-        isLockdown: false,
-      }).kind,
-    ).toBe("deny");
-    expect(
-      classifyActionPolicy({
-        action: "shell",
-        isChildSession: false,
-        isLockdown: true,
-      }).kind,
-    ).toBe("deny");
+      isExplicitFullAccessSession([
+        { action: "edit", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "allow" },
+        { action: "webfetch", resource: "*", effect: "allow" },
+        { action: "external_directory", resource: "*", effect: "allow" },
+      ]),
+    ).toBe(true);
   });
 
-  test("strictly parses reviewer JSON verdicts fail-closed", () => {
+  test("enforces exact OpenCode v2.5.1 MCP names, subagent ban, and default-review policy", () => {
+    expect(classifyActionPolicy({ action: "execute", isLockdown: false }).kind).toBe("deny");
+    expect(classifyActionPolicy({ action: "subagent", isLockdown: false }).kind).toBe("deny");
+    expect(
+      classifyActionPolicy({ action: "bb-bridge_update_environment_directory", isLockdown: false })
+        .kind,
+    ).toBe("deny");
+    expect(
+      classifyActionPolicy({ action: "bb-bridge_AskUserQuestion", isLockdown: false }).kind,
+    ).toBe("allow");
+    expect(
+      classifyActionPolicy({ action: "bb-bridge_bb_call_tool", isLockdown: false }).kind,
+    ).toBe("review");
+    expect(classifyActionPolicy({ action: "websearch", isLockdown: false }).kind).toBe("review");
+    expect(classifyActionPolicy({ action: "shell", isLockdown: true }).kind).toBe("deny");
+  });
+
+  test("strictly parses reviewer JSON verdicts (ALLOW, DENY, native ASK on ambiguous/malformed)", () => {
     expect(
       parseStrictReviewerVerdict('{"decision":"ALLOW","reason":"User asked for curl"}'),
     ).toEqual({ decision: "allow", reason: "User asked for curl" });
-    expect(parseStrictReviewerVerdict("ALLOW only after the user confirms").decision).toBe("deny");
-    expect(parseStrictReviewerVerdict("ALLOW: ok\nDENY: forbidden").decision).toBe("deny");
-    expect(parseStrictReviewerVerdict('{"decision":"ASK","reason":"unclear"}').decision).toBe(
-      "deny",
-    );
-    expect(parseStrictReviewerVerdict('{"decision":"ALLOW","reason":""}').decision).toBe("deny");
+    expect(
+      parseStrictReviewerVerdict('{"decision":"DENY","reason":"Credential access"}'),
+    ).toEqual({ decision: "deny", reason: "Credential access" });
+    expect(
+      parseStrictReviewerVerdict('{"decision":"ASK","reason":"Ambiguous delete"}'),
+    ).toEqual({ decision: "ask", reason: "Ambiguous delete" });
+    expect(parseStrictReviewerVerdict("ALLOW only after the user confirms").decision).toBe("ask");
+    expect(parseStrictReviewerVerdict("ALLOW: ok\nDENY: forbidden").decision).toBe("ask");
+    expect(parseStrictReviewerVerdict('{"decision":"ALLOW","reason":""}').decision).toBe("ask");
   });
 
   test("extractPatchPaths handles Codex patch and unified diff", () => {

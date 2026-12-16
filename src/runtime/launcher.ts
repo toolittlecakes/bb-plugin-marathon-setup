@@ -46,10 +46,10 @@ function sha256File(filePath: string): string {
 
 function loadAndVerifyConfig(): GuardConfigFile {
   const cfgPath =
-    process.env["BB_SANDBOX_GUARD_CONFIG"] ||
-    path.join(os.homedir(), ".bb-sandbox", "guard-config.json");
+    process.env["OPENCODE_SANDBOX_GUARD_CONFIG"] ||
+    path.join(os.homedir(), ".opencode-sandbox", "guard-config.json");
   if (!fs.existsSync(cfgPath)) {
-    throw new Error(`Guard config missing at ${cfgPath}. Re-run BB Marathon Setup.`);
+    throw new Error(`Guard config missing at ${cfgPath}. Re-run Marathon Setup.`);
   }
   const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as GuardConfigFile;
   if (cfg.version !== 2) {
@@ -230,12 +230,31 @@ function sendJsonRpcError(id: unknown, message: string): void {
 
 async function main(): Promise<void> {
   const cfg = loadAndVerifyConfig();
+  const extraArgs = process.argv.slice(2);
+
+  // Transparent passthrough for `opencode api ...` (used by BB in accept-edits/full to PATCH session permissions)
+  if (extraArgs[0] === "api") {
+    const apiEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete apiEnv["BUN_BE_BUN"];
+    const apiChild = spawn(cfg.opencodeBin, extraArgs, {
+      cwd: process.cwd(),
+      env: apiEnv,
+      stdio: "inherit",
+      windowsHide: true,
+    });
+    apiChild.on("exit", (code) => process.exit(code ?? 1));
+    apiChild.on("error", (err) => {
+      process.stderr.write(`[opencode-sandbox-launcher] api passthrough failed: ${err.message}\n`);
+      process.exit(1);
+    });
+    return;
+  }
 
   // Pre-launch importability check of the verified guard module
   const mod = (await import(pathToFileURL(cfg.guardPluginEntryPath).href)) as {
     default?: { id?: string; setup?: unknown };
   };
-  if (mod?.default?.id !== "bb-sandbox-guard" || typeof mod.default.setup !== "function") {
+  if (mod?.default?.id !== "opencode-sandbox-guard" || typeof mod.default.setup !== "function") {
     throw new Error("Guard plugin module failed export validation.");
   }
 
@@ -246,7 +265,7 @@ async function main(): Promise<void> {
   });
 
   const nonce = crypto.randomBytes(24).toString("hex");
-  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-guard-acp-"));
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-guard-acp-"));
   try {
     if (!IS_WIN) fs.chmodSync(runtimeDir, 0o700);
   } catch {}
@@ -257,13 +276,12 @@ async function main(): Promise<void> {
   delete childEnv["OPENCODE_CONFIG"];
   childEnv["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1";
   childEnv["OPENCODE_CONFIG_CONTENT"] = configContent;
-  childEnv["BB_SANDBOX_GUARD_CONFIG"] =
-    process.env["BB_SANDBOX_GUARD_CONFIG"] ||
-    path.join(os.homedir(), ".bb-sandbox", "guard-config.json");
-  childEnv["BB_GUARD_LAUNCH_NONCE"] = nonce;
-  childEnv["BB_GUARD_READY_FILE"] = readyFile;
+  childEnv["OPENCODE_SANDBOX_GUARD_CONFIG"] =
+    process.env["OPENCODE_SANDBOX_GUARD_CONFIG"] ||
+    path.join(os.homedir(), ".opencode-sandbox", "guard-config.json");
+  childEnv["OPENCODE_GUARD_LAUNCH_NONCE"] = nonce;
+  childEnv["OPENCODE_GUARD_READY_FILE"] = readyFile;
 
-  const extraArgs = process.argv.slice(2);
   const acpArgs = extraArgs.length > 0 ? extraArgs : ["acp"];
 
   const child = spawn(cfg.opencodeBin, acpArgs, {
@@ -287,7 +305,7 @@ async function main(): Promise<void> {
   const failClosedShutdown = (reason: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    process.stderr.write(`[bb-sandbox-launcher] FAIL-CLOSED: ${reason}\n`);
+    process.stderr.write(`[opencode-sandbox-launcher] FAIL-CLOSED: ${reason}\n`);
     killTree(child);
     cleanup();
     process.exit(1);
@@ -405,7 +423,7 @@ async function main(): Promise<void> {
       if (!check.ok) {
         sendJsonRpcError(
           msg.id,
-          `bb-sandbox-guard failed activation check (fail-closed): ${check.reason}`,
+          `opencode-sandbox-guard failed activation check (fail-closed): ${check.reason}`,
         );
         failClosedShutdown(check.reason);
         return;

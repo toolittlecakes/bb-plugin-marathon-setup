@@ -134,19 +134,24 @@ describe("config generators", () => {
     expect(mergeOpencodeConfig("{ broken", { defaultModel: DEFAULT_FREE_MODEL }).ok).toBe(false);
   });
 
-  test("buildOpencodeConfigContent disables idle eviction and denies execute on every agent", () => {
+  test("buildOpencodeConfigContent disables idle eviction, subagent, and execute on every agent", () => {
     const content = JSON.parse(
       buildOpencodeConfigContent({
-        guardPluginDir: "/home/u/.bb-sandbox/guard-plugin",
+        guardPluginDir: "/home/u/.opencode-sandbox/guard-plugin",
         agentIds: ["custom-agent"],
       }),
     );
     expect(content.automations).toBe(false);
     expect(content.formatter).toBe(false);
     expect(content.experimental.location_idle_timeout).toBe(false);
-    expect(content.plugins).toEqual(["/home/u/.bb-sandbox/guard-plugin"]);
+    expect(content.plugins).toEqual(["/home/u/.opencode-sandbox/guard-plugin"]);
     expect(content.agents["build"].permissions).toContainEqual({
       action: "execute",
+      resource: "*",
+      effect: "deny",
+    });
+    expect(content.agents["build"].permissions).toContainEqual({
+      action: "subagent",
       resource: "*",
       effect: "deny",
     });
@@ -157,7 +162,7 @@ describe("config generators", () => {
     });
   });
 
-  test("mergeProviderAcpCustomAgents uses --config=<path> and preserves other agents", () => {
+  test("mergeProviderAcpCustomAgents uses --config=<path>, ends with acp, and preserves other agents", () => {
     const paths = resolveInstallPaths("/home/u", "linux");
     const existing = JSON.stringify([{ id: "other", displayName: "Other", command: "/bin/other" }]);
     const merged = mergeProviderAcpCustomAgents(existing, paths);
@@ -168,11 +173,13 @@ describe("config generators", () => {
       const oc = arr.find((e: { id: string }) => e.id === "opencode");
       expect(oc.command).toBe("/home/u/.local/bin/opencode");
       expect(oc.args).toEqual([
-        "--config=/home/u/.bb-sandbox/bunfig.toml",
+        "--config=/home/u/.opencode-sandbox/bunfig.toml",
         "--no-env-file",
-        "/home/u/.bb-sandbox/launcher.js",
+        "/home/u/.opencode-sandbox/launcher.js",
+        "acp",
       ]);
       expect(oc.env.BUN_BE_BUN).toBe("1");
+      expect(oc.env.OPENCODE_SANDBOX_GUARD_CONFIG).toBe("/home/u/.opencode-sandbox/guard-config.json");
       expect(oc.env.OPENCODE_CONFIG_PROJECT_DISABLE).toBe("1");
       expect(oc.dialect).toBe("opencode");
       expect(oc.providerUsage).toBe(true);

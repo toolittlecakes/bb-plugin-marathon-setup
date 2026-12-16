@@ -846,7 +846,7 @@ export async function startWelcomeThreadInPersonal(
     environment: { type: "project-default" },
     providerId: "acp-opencode",
     model,
-    permissionMode: "full",
+    permissionMode: "accept-edits",
     title: "Добро пожаловать на марафон",
     prompt: buildWelcomePrompt({ hasApiKey, model }),
   });

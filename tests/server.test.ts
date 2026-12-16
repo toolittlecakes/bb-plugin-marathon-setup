@@ -80,7 +80,7 @@ describe("bb-plugin-marathon-setup server contract", () => {
       expect(chat).toEqual({ ok: true, threadId: "thr_welcome_1" });
       expect(capturedSpawn!["projectId"]).toBe("proj_real_personal");
       expect(capturedSpawn!["providerId"]).toBe("acp-opencode");
-      expect(capturedSpawn!["permissionMode"]).toBe("full");
+      expect(capturedSpawn!["permissionMode"]).toBe("accept-edits");
 
       if (process.platform !== "win32") {
         const elev = (await harness.behavior.callRpc("setup_enable_elevated", null)) as {

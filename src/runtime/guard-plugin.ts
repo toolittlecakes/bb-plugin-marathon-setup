@@ -11,6 +11,7 @@ import {
   extractSanitizedTranscriptV2,
   inspectPathCanonical,
   isBlockedToolName,
+  isExplicitFullAccessSession,
   isProtectedWorkspaceMutationPath,
   isSensitiveCanonicalPath,
   parseStrictReviewerVerdict,
@@ -27,14 +28,15 @@ const IS_WIN = process.platform === "win32";
 
 const WRAPPED_TOOLS = ["shell", "read", "write", "edit", "patch", "glob", "grep"] as const;
 const REMOVED_TOOLS = [
+  "subagent",
   "opencode_session_move",
   "opencode_worktree_create",
   "opencode_worktree_remove",
 ] as const;
 
 const SHELL_DESCRIPTION = `Execute a shell command.
-Commands run inside a native OS sandbox (codex sandbox) anchored to the workspace root by default: writes are allowed only inside the workspace directory, and network access is disabled.
-If a command needed for the user's request requires network access, installing tools, or reading/writing outside the workspace, rerun shell with sandbox_permissions="require_escalated" and a short honest justification explaining why the user's request requires it. Every escalated command is reviewed by an automated security reviewer (which approves or denies). Omit sandbox_permissions and justification for normal sandboxed commands.`;
+In Approve mode (default), commands run inside a native OS sandbox (codex sandbox) anchored to the workspace root: writes are allowed only inside the workspace directory, and network access is disabled.
+If a command needed for the user's request requires network access, installing tools, or reading/writing outside the workspace, rerun shell with sandbox_permissions="require_escalated" and a short honest justification explaining why the user's request requires it. Every escalated command is reviewed by an automated security reviewer (which may allow, deny, or ask the user for confirmation). Omit sandbox_permissions and justification for normal sandboxed commands.`;
 
 const SHELL_INPUT_SCHEMA = {
   type: "object",
@@ -90,8 +92,8 @@ interface ReadyRegistry {
 
 function getGuardConfigPath(): string {
   return (
-    process.env["BB_SANDBOX_GUARD_CONFIG"] ||
-    path.join(os.homedir(), ".bb-sandbox", "guard-config.json")
+    process.env["OPENCODE_SANDBOX_GUARD_CONFIG"] ||
+    path.join(os.homedir(), ".opencode-sandbox", "guard-config.json")
   );
 }
 
@@ -130,8 +132,8 @@ function appendAudit(
 function mutateReadyFile(
   updater: (reg: ReadyRegistry, nonce: string) => void,
 ): void {
-  const readyFile = process.env["BB_GUARD_READY_FILE"];
-  const nonce = process.env["BB_GUARD_LAUNCH_NONCE"];
+  const readyFile = process.env["OPENCODE_GUARD_READY_FILE"];
+  const nonce = process.env["OPENCODE_GUARD_LAUNCH_NONCE"];
   if (!readyFile || !nonce) return;
 
   let current: ReadyRegistry = { nonce, registrations: {}, sessions: {} };
@@ -357,6 +359,7 @@ interface OpencodePluginCtx {
     get(input: { sessionID: string }): Promise<{
       id?: string;
       parentID?: string | null;
+      permissions?: unknown;
       location?: { directory?: string };
     }>;
     list(input?: { cursor?: string; limit?: number }): Promise<
@@ -430,7 +433,7 @@ async function runEphemeralReviewer(
     try {
       const created = await withTimeout(
         ctx.session.create({
-          title: "bb-guard-review",
+          title: "opencode-guard-review",
           model: cfg.reviewerModel,
           location: { directory: cfg.reviewerEmptyDir },
           permissions: [{ action: "*", resource: "*", effect: "deny" }],
@@ -464,10 +467,10 @@ async function runEphemeralReviewer(
 }
 
 export default {
-  id: "bb-sandbox-guard",
+  id: "opencode-sandbox-guard",
   async setup(ctx: OpencodePluginCtx) {
     const registrationId = crypto.randomUUID();
-    const marker = `[bb-guard:${registrationId}]`;
+    const marker = `[opencode-guard:${registrationId}]`;
     const disposables: Array<{ dispose(): void }> = [];
     let isLockdown = false;
     let lockdownReason = "";
@@ -542,11 +545,11 @@ export default {
       } catch {}
     };
 
-    const resolveAuthoritativeSessionRoot = async (
+    const resolveAuthoritativeSession = async (
       sessionID: string,
-    ): Promise<{ readonly root: string; readonly isChildSession: boolean }> => {
+    ): Promise<{ readonly root: string; readonly fullAccess: boolean }> => {
       if (isLockdown || !cfg || !canonicalLocationDir) {
-        throw new Error(`bb-sandbox-guard LOCKDOWN: ${lockdownReason}`);
+        throw new Error(`opencode-sandbox-guard LOCKDOWN: ${lockdownReason}`);
       }
       if (relocatedSessions.has(sessionID)) {
         throw new Error("Session was relocated outside its initial workspace root (blocked).");
@@ -572,8 +575,8 @@ export default {
       }
       sessionRoots.set(sessionID, canonDir);
       recordSessionBinding(sessionID, canonDir);
-      const isChildSession = Boolean(info?.parentID);
-      return { root: canonDir, isChildSession };
+      const fullAccess = isExplicitFullAccessSession(info?.permissions);
+      return { root: canonDir, fullAccess };
     };
 
     const runSandboxedFsHelper = async (
@@ -667,7 +670,7 @@ export default {
           tool.description = `${SHELL_DESCRIPTION}\n${marker}`;
           tool.input = SHELL_INPUT_SCHEMA;
           tool.execute = async (input, context) => {
-            const { root: workspaceRoot } = await resolveAuthoritativeSessionRoot(
+            const { root: workspaceRoot, fullAccess } = await resolveAuthoritativeSession(
               context.sessionID,
             );
             if (!cfg) throw new Error("Guard config missing");
@@ -688,6 +691,34 @@ export default {
 
             const started = Date.now();
 
+            // Honest Full mode (when user explicitly switched BB thread to Full): run directly on host
+            if (fullAccess) {
+              const resolvedCwd = rawWorkdir
+                ? path.isAbsolute(rawWorkdir)
+                  ? rawWorkdir
+                  : path.resolve(workspaceRoot, rawWorkdir)
+                : workspaceRoot;
+              const shArgs = buildShellArgs(command);
+              const cleanEnv = sanitizeChildEnv(process.env);
+              const result = await runBoundedProcess(shArgs[0]!, shArgs.slice(1), {
+                cwd: resolvedCwd,
+                env: cleanEnv,
+                timeoutMs,
+                signal: context.signal,
+              });
+              const wall = (Date.now() - started) / 1000;
+              return {
+                content: formatShellResult(result, timeoutMs, "full-host"),
+                output: {
+                  exitCode: result.code ?? null,
+                  wallTimeSeconds: wall,
+                  output: `${result.stdout}${result.stderr}`,
+                  truncated: result.truncated,
+                },
+              };
+            }
+
+            // Approve mode (default): OS sandbox + require_escalated reviewed by LLM / native BB card
             if (mode === "require_escalated") {
               const justification =
                 typeof input["justification"] === "string" ? input["justification"].trim() : "";
@@ -726,13 +757,12 @@ export default {
                 signal: context.signal,
               });
               const wall = (Date.now() - started) / 1000;
-              const combined = `${result.stdout}${result.stderr}`;
               return {
                 content: formatShellResult(result, timeoutMs, "escalated-host"),
                 output: {
                   exitCode: result.code ?? null,
                   wallTimeSeconds: wall,
-                  output: combined,
+                  output: `${result.stdout}${result.stderr}`,
                   truncated: result.truncated,
                 },
               };
@@ -774,27 +804,28 @@ export default {
               signal: context.signal,
             });
             const wall = (Date.now() - started) / 1000;
-            const combined = `${result.stdout}${result.stderr}`;
             return {
               content: formatShellResult(result, timeoutMs, "codex-sandbox"),
               output: {
                 exitCode: result.code ?? null,
                 wallTimeSeconds: wall,
-                output: combined,
+                output: `${result.stdout}${result.stderr}`,
                 truncated: result.truncated,
               },
             };
           };
         });
 
-        // Write tool (OS-sandboxed inside workspace; escalated outside)
+        // Write tool
         editor.update("write", (tool) => {
           const origExecute = tool.execute;
           tool.description = `${tool.description}\n${marker}`;
           tool.execute = async (input, context) => {
-            const { root: workspaceRoot } = await resolveAuthoritativeSessionRoot(
+            const { root: workspaceRoot, fullAccess } = await resolveAuthoritativeSession(
               context.sessionID,
             );
+            if (fullAccess) return origExecute(input, context);
+
             const target = (input["filePath"] ?? input["file_path"] ?? input["path"]) as
               | string
               | undefined;
@@ -809,7 +840,9 @@ export default {
                 opencodeConfigDir: cfg?.opencodeConfigDir,
               })
             ) {
-              throw new Error(`Access to sensitive file blocked by bb-sandbox-guard: ${target}`);
+              throw new Error(
+                `Access to sensitive file blocked by opencode-sandbox-guard: ${target}`,
+              );
             }
             if (
               inspected.insideWorkspace &&
@@ -847,14 +880,16 @@ export default {
           };
         });
 
-        // Edit tool (OS-sandboxed inside workspace; escalated outside)
+        // Edit tool
         editor.update("edit", (tool) => {
           const origExecute = tool.execute;
           tool.description = `${tool.description}\n${marker}`;
           tool.execute = async (input, context) => {
-            const { root: workspaceRoot } = await resolveAuthoritativeSessionRoot(
+            const { root: workspaceRoot, fullAccess } = await resolveAuthoritativeSession(
               context.sessionID,
             );
+            if (fullAccess) return origExecute(input, context);
+
             const target = (input["filePath"] ?? input["file_path"] ?? input["path"]) as
               | string
               | undefined;
@@ -875,7 +910,9 @@ export default {
                 opencodeConfigDir: cfg?.opencodeConfigDir,
               })
             ) {
-              throw new Error(`Access to sensitive file blocked by bb-sandbox-guard: ${target}`);
+              throw new Error(
+                `Access to sensitive file blocked by opencode-sandbox-guard: ${target}`,
+              );
             }
             if (
               inspected.insideWorkspace &&
@@ -915,14 +952,16 @@ export default {
           };
         });
 
-        // Patch tool (OS-sandboxed inside workspace; unparsed fails closed; external escalated)
+        // Patch tool
         editor.update("patch", (tool) => {
           const origExecute = tool.execute;
           tool.description = `${tool.description}\n${marker}`;
           tool.execute = async (input, context) => {
-            const { root: workspaceRoot } = await resolveAuthoritativeSessionRoot(
+            const { root: workspaceRoot, fullAccess } = await resolveAuthoritativeSession(
               context.sessionID,
             );
+            if (fullAccess) return origExecute(input, context);
+
             const patchText = (input["patchText"] ?? input["patch"] ?? input["input"]) as
               | string
               | undefined;
@@ -943,7 +982,7 @@ export default {
                 })
               ) {
                 throw new Error(
-                  `Access to sensitive file blocked by bb-sandbox-guard: ${rawTarget}`,
+                  `Access to sensitive file blocked by opencode-sandbox-guard: ${rawTarget}`,
                 );
               }
               if (
@@ -991,9 +1030,11 @@ export default {
           const origExecute = tool.execute;
           tool.description = `${tool.description}\n${marker}`;
           tool.execute = async (input, context) => {
-            const { root: workspaceRoot } = await resolveAuthoritativeSessionRoot(
+            const { root: workspaceRoot, fullAccess } = await resolveAuthoritativeSession(
               context.sessionID,
             );
+            if (fullAccess) return origExecute(input, context);
+
             const target = (input["filePath"] ?? input["file_path"] ?? input["path"]) as
               | string
               | undefined;
@@ -1007,7 +1048,9 @@ export default {
                 opencodeConfigDir: cfg?.opencodeConfigDir,
               })
             ) {
-              throw new Error(`Access to sensitive file blocked by bb-sandbox-guard: ${target}`);
+              throw new Error(
+                `Access to sensitive file blocked by opencode-sandbox-guard: ${target}`,
+              );
             }
             if (!inspected.insideWorkspace) {
               await ctx.permission.assert({
@@ -1029,9 +1072,11 @@ export default {
             const origExecute = tool.execute;
             tool.description = `${tool.description}\n${marker}`;
             tool.execute = async (input, context) => {
-              const { root: workspaceRoot } = await resolveAuthoritativeSessionRoot(
+              const { root: workspaceRoot, fullAccess } = await resolveAuthoritativeSession(
                 context.sessionID,
               );
+              if (fullAccess) return origExecute(input, context);
+
               const rawTarget = input["path"];
               if (typeof rawTarget === "string" && rawTarget.trim()) {
                 const inspected = inspectPathCanonical(rawTarget, workspaceRoot);
@@ -1042,7 +1087,7 @@ export default {
                   })
                 ) {
                   throw new Error(
-                    `Access to sensitive path blocked by bb-sandbox-guard: ${rawTarget}`,
+                    `Access to sensitive path blocked by opencode-sandbox-guard: ${rawTarget}`,
                   );
                 }
                 if (!inspected.insideWorkspace) {
@@ -1057,7 +1102,6 @@ export default {
                 }
               }
               const res = (await origExecute(input, context)) as { content?: unknown };
-              // Strip lines referencing sensitive secret files from grep/glob results
               if (typeof res?.content === "string") {
                 const safeLines = res.content.split(/\r?\n/).filter((line) => {
                   const trimmed = line.trim();
@@ -1104,7 +1148,7 @@ export default {
       // 4. execute.before defense-in-depth (checks advertised tool name AND underlying info.name / info.id)
       const beforeReg = await ctx.tool.hook("execute.before", (event) => {
         if (isLockdown) {
-          throw new Error(`bb-sandbox-guard LOCKDOWN: ${lockdownReason}`);
+          throw new Error(`opencode-sandbox-guard LOCKDOWN: ${lockdownReason}`);
         }
         if (
           isBlockedToolName(event.tool) ||
@@ -1112,36 +1156,44 @@ export default {
           isBlockedToolName(event.info?.id)
         ) {
           throw new Error(
-            `Tool "${event.info?.name ?? event.tool ?? "unknown"}" is blocked by bb-sandbox-guard.`,
+            `Tool "${event.info?.name ?? event.tool ?? "unknown"}" is disabled by opencode-sandbox-guard.`,
           );
         }
       });
       disposables.push(beforeReg);
 
-      // 5. Strict single-stage fail-closed LLM reviewer on permission.evaluate
+      // 5. Approve-for-me LLM reviewer on permission.evaluate (active in Approve / accept-edits; bypassed in explicit Full)
       const permReg = await ctx.permission.hook("evaluate", async (event) => {
         if (event.effect === "deny") return;
         if (isLockdown || !cfg) {
           event.effect = "deny";
-          event.message = `bb-sandbox-guard LOCKDOWN: ${lockdownReason}`;
+          event.message = `opencode-sandbox-guard LOCKDOWN: ${lockdownReason}`;
           return;
         }
 
         let workspaceRoot = canonicalLocationDir;
-        let isChildSession = false;
+        let fullAccess = false;
         try {
-          const auth = await resolveAuthoritativeSessionRoot(event.sessionID);
+          const auth = await resolveAuthoritativeSession(event.sessionID);
           workspaceRoot = auth.root;
-          isChildSession = auth.isChildSession;
+          fullAccess = auth.fullAccess;
         } catch (cause) {
           event.effect = "deny";
           event.message = cause instanceof Error ? cause.message : String(cause);
           return;
         }
 
+        // In explicit BB Full mode, honor Full access (only keeping subagent/blocked-tool disables)
+        if (fullAccess) {
+          if (isBlockedToolName(event.action)) {
+            event.effect = "deny";
+            event.message = `Action "${event.action}" is disabled by opencode-sandbox-guard.`;
+          }
+          return;
+        }
+
         const policy = classifyActionPolicy({
           action: event.action,
-          isChildSession,
           isLockdown,
         });
 
@@ -1155,11 +1207,13 @@ export default {
           return;
         }
 
+        // Normal sandboxed workspace tools (including `shell`, which BB `accept-edits` marks `ask`) auto-allow with 0 clicks
         if (policy.kind === "allow") {
+          event.effect = "allow";
           return;
         }
 
-        // Everything else requires strict LLM review with concrete action arguments and verified user intent
+        // Escalated / network / external MCP actions: review with LLM -> ALLOW, DENY, or native BB ASK card
         const resources = Array.isArray(event.resources) ? [...event.resources] : [];
         const metadataInput = event.metadata?.["input"];
         const hasConcreteResource = resources.some((r) => r.trim().length > 0 && r.trim() !== "*");
@@ -1169,9 +1223,9 @@ export default {
           (typeof metadataInput !== "object" || Object.keys(metadataInput as object).length > 0);
 
         if (!hasConcreteResource && !hasConcreteInput) {
-          event.effect = "deny";
-          event.message = `Action "${event.action}" lacked concrete arguments to review safely — ask the user directly in chat.`;
-          appendAudit(cfg.logPath, "review_deny_opaque", { action: event.action });
+          event.effect = "ask";
+          event.message = `Action "${event.action}" lacked concrete arguments for automatic review — please approve or deny.`;
+          appendAudit(cfg.logPath, "review_ask_opaque", { action: event.action });
           return;
         }
 
@@ -1182,8 +1236,8 @@ export default {
             CONTEXT_TIMEOUT_MS,
           );
         } catch (cause) {
-          event.effect = "deny";
-          event.message = "Unable to read session context for security review (fail-closed).";
+          event.effect = "ask";
+          event.message = "Unable to read session context for automatic review — please decide.";
           appendAudit(cfg.logPath, "context_failed", {
             action: event.action,
             error: cause instanceof Error ? cause.message : String(cause),
@@ -1193,10 +1247,10 @@ export default {
 
         const transcript = extractSanitizedTranscriptV2(messages);
         if (transcript.userMessages.length === 0) {
-          event.effect = "deny";
+          event.effect = "ask";
           event.message =
-            "Cannot auto-approve without an explicit human user request in session history — ask the user in chat.";
-          appendAudit(cfg.logPath, "review_deny_no_user_intent", { action: event.action });
+            "No explicit user message found for automatic approval — please confirm.";
+          appendAudit(cfg.logPath, "review_ask_no_user_intent", { action: event.action });
           return;
         }
 
@@ -1210,9 +1264,8 @@ export default {
 
         const rawResponse = await runEphemeralReviewer(ctx, cfg, prompt);
         if (rawResponse === null) {
-          event.effect = "deny";
-          event.message =
-            "Security reviewer is temporarily unavailable (fail-closed in BB Full). Ask the user in chat or retry.";
+          event.effect = "ask";
+          event.message = "Security reviewer is temporarily unavailable — please decide yourself.";
           appendAudit(cfg.logPath, "review_unavailable", { action: event.action });
           return;
         }
@@ -1229,8 +1282,14 @@ export default {
           return;
         }
 
-        event.effect = "deny";
-        event.message = `${verdict.reason} Ask the user directly in chat for explicit confirmation if this action is truly needed.`;
+        if (verdict.decision === "deny") {
+          event.effect = "deny";
+          event.message = `${verdict.reason} Find a safer path and do not try to bypass the sandbox.`;
+          return;
+        }
+
+        event.effect = "ask";
+        event.message = verdict.reason;
       });
       disposables.push(permReg);
 
@@ -1254,7 +1313,6 @@ export default {
           cursor = next;
         }
 
-        // Publish live readiness ONLY after all 10 wrapper assertions + session enumeration succeeded
         mutateReadyFile((reg) => {
           reg.registrations[canonicalLocationDir] = {
             registrationId,
@@ -1305,7 +1363,7 @@ export default {
       } catch {
         // Ignore I/O failures — process termination in finally is unconditional
       } finally {
-        if (process.env["BB_GUARD_LAUNCH_NONCE"]) {
+        if (process.env["OPENCODE_GUARD_LAUNCH_NONCE"]) {
           try {
             process.kill(process.pid, "SIGKILL");
           } catch {}

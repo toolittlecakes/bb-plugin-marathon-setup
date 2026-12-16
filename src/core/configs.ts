@@ -101,7 +101,7 @@ export function buildTrustedBunfigToml(): string {
 export function buildGuardPluginPackageJson(): string {
   return `${JSON.stringify(
     {
-      name: "bb-sandbox-guard",
+      name: "opencode-sandbox-guard",
       version: "2.0.0",
       type: "module",
       main: "./index.js",
@@ -220,6 +220,8 @@ const RESTRICTIVENESS: Readonly<Record<PermissionRule["effect"], number>> = {
 export const HARD_DENY_PERMISSIONS: readonly PermissionRule[] = [
   { action: "execute", resource: "*", effect: "deny" },
   { action: "automation", resource: "*", effect: "deny" },
+  { action: "subagent", resource: "*", effect: "deny" },
+  { action: "task", resource: "*", effect: "deny" },
   { action: "opencode_session_move", resource: "*", effect: "deny" },
   { action: "opencode_worktree_create", resource: "*", effect: "deny" },
   { action: "opencode_worktree_remove", resource: "*", effect: "deny" },
@@ -397,10 +399,11 @@ export function mergeProviderAcpCustomAgents(
       `--config=${paths.trustedBunfigPath}`,
       "--no-env-file",
       paths.launcherPath,
+      "acp",
     ],
     env: {
       BUN_BE_BUN: "1",
-      BB_SANDBOX_GUARD_CONFIG: paths.guardConfigPath,
+      OPENCODE_SANDBOX_GUARD_CONFIG: paths.guardConfigPath,
       OPENCODE_CONFIG_PROJECT_DISABLE: "1",
     },
     dialect: "opencode",
