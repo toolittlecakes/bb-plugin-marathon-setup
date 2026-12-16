@@ -358,7 +358,8 @@ export async function verifyInstalledStack(
   paths: InstallPaths,
   platform: SupportedPlatform,
 ): Promise<Result<void>> {
-  const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bb-verify-"));
+  fs.mkdirSync(paths.sandboxRootDir, { recursive: true });
+  const probeRoot = fs.mkdtempSync(path.join(paths.sandboxRootDir, ".verify-probe-"));
   const probeWs = path.join(probeRoot, "ws");
   fs.mkdirSync(probeWs, { recursive: true });
 

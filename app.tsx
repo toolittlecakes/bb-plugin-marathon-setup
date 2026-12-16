@@ -62,7 +62,7 @@ function StatusRow({
     <div className="flex items-center justify-between gap-3 py-2 text-sm">
       <div className="flex min-w-0 items-center gap-2.5">
         <Icon
-          name={ok ? "CheckCircle2" : "Circle"}
+          name={ok ? "CircleCheck" : "Circle"}
           className={cn(
             "size-4 shrink-0",
             ok ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground",
@@ -270,7 +270,7 @@ function MarathonSetupPage() {
                 disabled={isRunning || !status?.supported}
               >
                 <Icon
-                  name={isRunning ? "Loader2" : "Rocket"}
+                  name={isRunning ? "Loading" : "Download"}
                   className={cn("mr-1.5 size-4", isRunning && "animate-spin")}
                 />
                 {isRunning
@@ -400,7 +400,7 @@ function MarathonSetupPage() {
                   onClick={() => void handleEnableElevated()}
                 >
                   <Icon
-                    name={elevating ? "Loader2" : "Shield"}
+                    name={elevating ? "Loading" : "Check"}
                     className={cn("mr-1.5 size-4", elevating && "animate-spin")}
                   />
                   {elevating
@@ -438,7 +438,7 @@ function MarathonSetupPage() {
               disabled={!status?.readyForChat || isRunning || startingChat}
             >
               <Icon
-                name={startingChat ? "Loader2" : "MessageSquare"}
+                name={startingChat ? "Loading" : "MessageSquarePlus"}
                 className={cn("mr-1.5 size-4", startingChat && "animate-spin")}
               />
               {startingChat ? "Открываю чат..." : "Открыть первый чат"}
@@ -477,7 +477,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "setup",
     title: "Настройка марафона",
-    icon: "Rocket",
+    icon: "Download",
     path: "setup",
     component: MarathonSetupPage,
     experimental_useBadge: SetupBadge,

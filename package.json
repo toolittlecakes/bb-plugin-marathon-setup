@@ -16,6 +16,7 @@
   "files": [
     "dist",
     "skills",
+    "icon.svg",
     "PLUGIN_OVERVIEW.md",
     "package.json",
     "README.md"
@@ -28,9 +29,9 @@
   },
   "bb": {
     "name": "Marathon Setup",
-    "description": "One-click setup for OpenCode, native OS sandbox (macOS & Windows without WSL), auto-mode reviewer, and recommended BB plugins. Safe to uninstall once finished.",
+    "description": "Install OpenCode, native OS sandbox, auto-mode reviewer, and Marathon BB plugins in one click. Safe to uninstall once finished.",
     "branding": {
-      "icon": "Rocket"
+      "icon": "./icon.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx",
