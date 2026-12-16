@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { MARATHON_BUILTIN_PLUGINS } from "../core/configs";
+import { MARATHON_BUILTIN_PLUGINS, type GuardConfigFile } from "../core/configs";
 import {
   detectWindowsSandboxModeFromToml,
+  isExactPinnedOpencodeVersion,
   parseWindowsAdminEligibility,
   resolveInstallPaths,
   resolvePlatformTarget,
@@ -18,8 +20,10 @@ export interface SetupStatusSnapshot {
   readonly unsupportedReason: string | null;
   readonly platform: SupportedPlatform | string;
   readonly arch: SupportedArch | string;
+  readonly remoteHostWarning: string | null;
   readonly opencode: {
     readonly installed: boolean;
+    readonly exactVersionMatch: boolean;
     readonly version: string | null;
     readonly binaryPath: string | null;
   };
@@ -34,17 +38,25 @@ export interface SetupStatusSnapshot {
   };
   readonly guardPlugin: {
     readonly installed: boolean;
+    readonly integrityOk: boolean;
+    readonly launcherConfigured: boolean;
     readonly path: string | null;
   };
   readonly bb: {
     readonly hasOpencodeApiKey: boolean;
+    readonly hasProjectConfigDisable: boolean;
     readonly acpOpencodeAvailable: boolean;
     readonly defaultProviderIsOpencode: boolean;
+    readonly personalProjectFound: boolean;
     readonly marathonPluginsEnabled: number;
     readonly marathonPluginsTotal: number;
     readonly missingPluginIds: readonly string[];
   };
   readonly readyForChat: boolean;
+}
+
+function sha256File(filePath: string): string {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 }
 
 async function probeBinaryVersion(
@@ -75,6 +87,45 @@ export async function probeWindowsAdmin(): Promise<{
   return parseWindowsAdminEligibility(res.stdout);
 }
 
+function checkGuardIntegrity(guardConfigPath: string, launcherPath: string, bunfigPath: string): boolean {
+  if (
+    !fs.existsSync(guardConfigPath) ||
+    !fs.existsSync(launcherPath) ||
+    !fs.existsSync(bunfigPath)
+  ) {
+    return false;
+  }
+  try {
+    const cfg = JSON.parse(fs.readFileSync(guardConfigPath, "utf8")) as Partial<GuardConfigFile>;
+    if (
+      cfg.version !== 2 ||
+      !cfg.codexBin ||
+      !cfg.codexBinSha256 ||
+      !cfg.guardPluginEntryPath ||
+      !cfg.guardPluginSha256 ||
+      !cfg.fsHelperPath ||
+      !cfg.fsHelperSha256
+    ) {
+      return false;
+    }
+    if (!fs.existsSync(cfg.codexBin) || sha256File(cfg.codexBin) !== cfg.codexBinSha256) {
+      return false;
+    }
+    if (
+      !fs.existsSync(cfg.guardPluginEntryPath) ||
+      sha256File(cfg.guardPluginEntryPath) !== cfg.guardPluginSha256
+    ) {
+      return false;
+    }
+    if (!fs.existsSync(cfg.fsHelperPath) || sha256File(cfg.fsHelperPath) !== cfg.fsHelperSha256) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function probeSetupStatus(
   bb: BbPluginApi,
 ): Promise<SetupStatusSnapshot> {
@@ -85,7 +136,8 @@ export async function probeSetupStatus(
       unsupportedReason: targetResult.error.message,
       platform: process.platform,
       arch: process.arch,
-      opencode: { installed: false, version: null, binaryPath: null },
+      remoteHostWarning: null,
+      opencode: { installed: false, exactVersionMatch: false, version: null, binaryPath: null },
       codexSandbox: {
         installed: false,
         version: null,
@@ -95,11 +147,13 @@ export async function probeSetupStatus(
         windowsCanElevate: false,
         windowsIsElevated: false,
       },
-      guardPlugin: { installed: false, path: null },
+      guardPlugin: { installed: false, integrityOk: false, launcherConfigured: false, path: null },
       bb: {
         hasOpencodeApiKey: false,
+        hasProjectConfigDisable: false,
         acpOpencodeAvailable: false,
         defaultProviderIsOpencode: false,
+        personalProjectFound: false,
         marathonPluginsEnabled: 0,
         marathonPluginsTotal: MARATHON_BUILTIN_PLUGINS.length,
         missingPluginIds: [...MARATHON_BUILTIN_PLUGINS],
@@ -109,9 +163,8 @@ export async function probeSetupStatus(
   }
 
   const target = targetResult.value;
-  const paths = resolveInstallPaths(os.homedir(), target.platform);
+  const paths = resolveInstallPaths(os.homedir(), target.platform, process.env);
 
-  // Check opencode at our managed path first, then PATH fallback
   let opencodePath: string | null = null;
   let opencodeVersion: string | null = null;
   if (fs.existsSync(paths.opencodeBin)) {
@@ -121,16 +174,8 @@ export async function probeSetupStatus(
       opencodeVersion = v.version;
     }
   }
-  if (!opencodePath) {
-    const fallbackCmd = target.platform === "win32" ? "opencode.exe" : "opencode";
-    const v = await probeBinaryVersion(fallbackCmd);
-    if (v.ok) {
-      opencodePath = fallbackCmd;
-      opencodeVersion = v.version;
-    }
-  }
+  const exactVersionMatch = isExactPinnedOpencodeVersion(opencodeVersion);
 
-  // Check codex sandbox binary
   let codexPath: string | null = null;
   let codexVersion: string | null = null;
   if (fs.existsSync(paths.codexBin)) {
@@ -150,25 +195,48 @@ export async function probeSetupStatus(
       : null;
   const windowsAdmin = await probeWindowsAdmin();
   const guardInstalled =
-    fs.existsSync(paths.guardPluginPath) && fs.existsSync(paths.guardConfigPath);
+    fs.existsSync(paths.guardPluginEntryPath) && fs.existsSync(paths.guardConfigPath);
+  const integrityOk = checkGuardIntegrity(
+    paths.guardConfigPath,
+    paths.launcherPath,
+    paths.trustedBunfigPath,
+  );
 
-  // Check BB state via SDK (defensive against individual API errors)
   let hasOpencodeApiKey = false;
+  let hasProjectConfigDisable = false;
   try {
     const envList = await bb.sdk.system.machineEnvironment();
-    hasOpencodeApiKey = envList.variables.some(
-      (variable) => variable.name === "OPENCODE_API_KEY",
+    hasOpencodeApiKey = envList.variables.some((v) => v.name === "OPENCODE_API_KEY");
+    hasProjectConfigDisable = envList.variables.some(
+      (v) => v.name === "OPENCODE_CONFIG_PROJECT_DISABLE",
     );
   } catch (cause) {
     bb.log.warn(`machineEnvironment probe failed: ${String(cause)}`);
   }
 
   let defaultProviderIsOpencode = false;
+  let remoteHostWarning: string | null = null;
   try {
     const cfg = await bb.sdk.system.config();
     defaultProviderIsOpencode = cfg.generalSettings.defaultProviderId === "acp-opencode";
+    const primaryHostId = (cfg as { primaryHostId?: string | null }).primaryHostId;
+    if (primaryHostId === null) {
+      remoteHostWarning =
+        "Сервер BB не привязан к локальному хосту — установка применяется к машине, на которой запущен сервер BB.";
+    }
   } catch (cause) {
     bb.log.warn(`system.config probe failed: ${String(cause)}`);
+  }
+
+  let launcherConfigured = false;
+  try {
+    const acpSettings = await bb.sdk.plugins.getSettings({ pluginId: "provider-acp" });
+    const rawAgents = (acpSettings.values as Record<string, unknown> | undefined)?.["customAgents"];
+    if (typeof rawAgents === "string" && rawAgents.includes(paths.launcherPath)) {
+      launcherConfigured = true;
+    }
+  } catch (cause) {
+    bb.log.warn(`provider-acp settings probe failed: ${String(cause)}`);
   }
 
   let acpOpencodeAvailable = false;
@@ -179,6 +247,14 @@ export async function probeSetupStatus(
     );
   } catch (cause) {
     bb.log.warn(`providers.list probe failed: ${String(cause)}`);
+  }
+
+  let personalProjectFound = false;
+  try {
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    personalProjectFound = projects.some((p) => p.kind === "personal");
+  } catch (cause) {
+    bb.log.warn(`projects.list probe failed: ${String(cause)}`);
   }
 
   const missingPluginIds: string[] = [];
@@ -201,18 +277,26 @@ export async function probeSetupStatus(
   }
 
   const readyForChat =
-    opencodePath !== null &&
+    exactVersionMatch &&
     codexPath !== null &&
     codexToml !== null &&
-    guardInstalled;
+    guardInstalled &&
+    integrityOk &&
+    launcherConfigured &&
+    hasProjectConfigDisable &&
+    acpOpencodeAvailable &&
+    defaultProviderIsOpencode &&
+    personalProjectFound;
 
   return {
     supported: true,
     unsupportedReason: null,
     platform: target.platform,
     arch: target.arch,
+    remoteHostWarning,
     opencode: {
       installed: opencodePath !== null,
+      exactVersionMatch,
       version: opencodeVersion,
       binaryPath: opencodePath,
     },
@@ -227,12 +311,16 @@ export async function probeSetupStatus(
     },
     guardPlugin: {
       installed: guardInstalled,
-      path: guardInstalled ? paths.guardPluginPath : null,
+      integrityOk,
+      launcherConfigured,
+      path: guardInstalled ? paths.guardPluginEntryPath : null,
     },
     bb: {
       hasOpencodeApiKey,
+      hasProjectConfigDisable,
       acpOpencodeAvailable,
       defaultProviderIsOpencode,
+      personalProjectFound,
       marathonPluginsEnabled,
       marathonPluginsTotal: MARATHON_BUILTIN_PLUGINS.length,
       missingPluginIds,

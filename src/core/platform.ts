@@ -6,6 +6,7 @@ export type SupportedArch = "x64" | "arm64";
 export type WindowsSandboxMode = "unelevated" | "elevated";
 
 export const OPENCODE_RELEASE_TAG = "v2.5.1";
+export const OPENCODE_PINNED_VERSION = "2.5.1";
 export const CODEX_RELEASE_TAG = "rust-v0.178.0";
 
 export interface PlatformTarget {
@@ -17,6 +18,7 @@ export interface DownloadAsset {
   readonly url: string;
   readonly filename: string;
   readonly archiveKind: "zip" | "tar.gz";
+  readonly sha256: string;
 }
 
 export interface InstallPaths {
@@ -31,12 +33,46 @@ export interface InstallPaths {
   readonly codexConfigPath: string;
   readonly guardConfigPath: string;
   readonly guardLogPath: string;
+  readonly guardPluginDir: string;
+  readonly guardPluginPackageJsonPath: string;
+  readonly guardPluginEntryPath: string;
+  readonly fsHelperPath: string;
+  readonly launcherPath: string;
+  readonly trustedBunfigPath: string;
+  readonly reviewerEmptyDir: string;
   readonly opencodeConfigDir: string;
   readonly opencodeConfigPath: string;
-  readonly opencodePluginsDir: string;
-  readonly guardPluginPath: string;
-  readonly opencodeAgentsMdPath: string;
 }
+
+const OPENCODE_SHA256: Readonly<Record<string, string>> = {
+  "opencode-darwin-arm64.zip":
+    "f24bb17c7176a9064827b5098d953583aed4df89b01432ae99abfe3e6068e5ca",
+  "opencode-darwin-x64.zip":
+    "efc0f085c91830c1de26c9022b1e0f4e620695a66f0ff4dc6070afa0236d14a2",
+  "opencode-linux-arm64.tar.gz":
+    "6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372",
+  "opencode-linux-x64.tar.gz":
+    "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def",
+  "opencode-windows-arm64.zip":
+    "a541edc0d6fd12d8ce5c3c768edbbeb92810dc0bb7b56e44b7909a2f3b8f759c",
+  "opencode-windows-x64.zip":
+    "0072544b2a8bc9c8abbd866c7989bf41e70e8ff003b077acec8edbe63e7fe430",
+};
+
+const CODEX_SHA256: Readonly<Record<string, string>> = {
+  "codex-aarch64-apple-darwin.tar.gz":
+    "a28d9ea62b56fd3a14769f045f433020f654ebc72255cb998d82b59ae0bcbbf7",
+  "codex-x86_64-apple-darwin.tar.gz":
+    "da66febe75ecab86284f1207544d395cd04a64f91e7dce96b147630eebe8ac49",
+  "codex-aarch64-unknown-linux-musl.tar.gz":
+    "bb12c2b70cfbdddf9a3026799980a02657e91bf295a94a1490b54f760b869dea",
+  "codex-x86_64-unknown-linux-musl.tar.gz":
+    "0509630fd2a65c6dd96b3bb6fdd7e3922c78899b324be86748f6fc3535b8705f",
+  "codex-package-aarch64-pc-windows-msvc.tar.gz":
+    "278d697205e3da28496c7178b88522d2bb098b8b7035124eb30f65f17c5a3600",
+  "codex-package-x86_64-pc-windows-msvc.tar.gz":
+    "b46485bda8f31d2368e59f6afab21dacc0497b2324c72c64ed36e3cbc017ba64",
+};
 
 export function resolvePlatformTarget(
   platform: string,
@@ -65,36 +101,68 @@ export function resolvePlatformTarget(
 
 export function resolveOpencodeAsset(target: PlatformTarget): DownloadAsset {
   const base = `https://github.com/anomalyco/opencode/releases/download/${OPENCODE_RELEASE_TAG}`;
+  let filename: string;
+  let archiveKind: "zip" | "tar.gz";
   if (target.platform === "win32") {
-    const filename = `opencode-windows-${target.arch}.zip`;
-    return { url: `${base}/${filename}`, filename, archiveKind: "zip" };
+    filename = `opencode-windows-${target.arch}.zip`;
+    archiveKind = "zip";
+  } else if (target.platform === "darwin") {
+    filename = `opencode-darwin-${target.arch}.zip`;
+    archiveKind = "zip";
+  } else {
+    filename = `opencode-linux-${target.arch}.tar.gz`;
+    archiveKind = "tar.gz";
   }
-  if (target.platform === "darwin") {
-    const filename = `opencode-darwin-${target.arch}.zip`;
-    return { url: `${base}/${filename}`, filename, archiveKind: "zip" };
+  const sha256 = OPENCODE_SHA256[filename];
+  if (!sha256) {
+    throw new Error(`Missing pinned SHA-256 digest for ${filename}`);
   }
-  const filename = `opencode-linux-${target.arch}.tar.gz`;
-  return { url: `${base}/${filename}`, filename, archiveKind: "tar.gz" };
+  return { url: `${base}/${filename}`, filename, archiveKind, sha256 };
 }
 
 export function resolveCodexAsset(target: PlatformTarget): DownloadAsset {
   const base = `https://github.com/openai/codex/releases/download/${CODEX_RELEASE_TAG}`;
   const rustArch = target.arch === "arm64" ? "aarch64" : "x86_64";
+  let filename: string;
   if (target.platform === "win32") {
-    const filename = `codex-package-${rustArch}-pc-windows-msvc.tar.gz`;
-    return { url: `${base}/${filename}`, filename, archiveKind: "tar.gz" };
+    filename = `codex-package-${rustArch}-pc-windows-msvc.tar.gz`;
+  } else if (target.platform === "darwin") {
+    filename = `codex-${rustArch}-apple-darwin.tar.gz`;
+  } else {
+    filename = `codex-${rustArch}-unknown-linux-musl.tar.gz`;
   }
-  if (target.platform === "darwin") {
-    const filename = `codex-${rustArch}-apple-darwin.tar.gz`;
-    return { url: `${base}/${filename}`, filename, archiveKind: "tar.gz" };
+  const sha256 = CODEX_SHA256[filename];
+  if (!sha256) {
+    throw new Error(`Missing pinned SHA-256 digest for ${filename}`);
   }
-  const filename = `codex-${rustArch}-unknown-linux-musl.tar.gz`;
-  return { url: `${base}/${filename}`, filename, archiveKind: "tar.gz" };
+  return { url: `${base}/${filename}`, filename, archiveKind: "tar.gz", sha256 };
+}
+
+/**
+ * Matches OpenCode v2.5.1's global configuration directory resolution:
+ * `OPENCODE_CONFIG_DIR` -> `$XDG_CONFIG_HOME/opencode` -> `~/.config/opencode`.
+ */
+export function resolveOpencodeConfigDir(
+  homeDir: string,
+  platform: SupportedPlatform,
+  env: Readonly<Record<string, string | undefined>> = {},
+): string {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const explicit = env["OPENCODE_CONFIG_DIR"]?.trim();
+  if (explicit) {
+    return p.isAbsolute(explicit) ? p.normalize(explicit) : p.resolve(homeDir, explicit);
+  }
+  const xdg = env["XDG_CONFIG_HOME"]?.trim();
+  if (xdg) {
+    return p.join(xdg, "opencode");
+  }
+  return p.join(homeDir, ".config", "opencode");
 }
 
 export function resolveInstallPaths(
   homeDir: string,
   platform: SupportedPlatform,
+  env: Readonly<Record<string, string | undefined>> = {},
 ): InstallPaths {
   const p = platform === "win32" ? path.win32 : path.posix;
   const localBinDir = p.join(homeDir, ".local", "bin");
@@ -117,11 +185,15 @@ export function resolveInstallPaths(
   const codexConfigPath = p.join(codexHomeDir, "config.toml");
   const guardConfigPath = p.join(sandboxRootDir, "guard-config.json");
   const guardLogPath = p.join(sandboxRootDir, "guard-events.log");
-  const opencodeConfigDir = p.join(homeDir, ".config", "opencode");
+  const guardPluginDir = p.join(sandboxRootDir, "guard-plugin");
+  const guardPluginPackageJsonPath = p.join(guardPluginDir, "package.json");
+  const guardPluginEntryPath = p.join(guardPluginDir, "index.js");
+  const fsHelperPath = p.join(sandboxRootDir, "sandbox-fs-helper.js");
+  const launcherPath = p.join(sandboxRootDir, "launcher.js");
+  const trustedBunfigPath = p.join(sandboxRootDir, "bunfig.toml");
+  const reviewerEmptyDir = p.join(sandboxRootDir, "reviewer-cwd");
+  const opencodeConfigDir = resolveOpencodeConfigDir(homeDir, platform, env);
   const opencodeConfigPath = p.join(opencodeConfigDir, "opencode.jsonc");
-  const opencodePluginsDir = p.join(opencodeConfigDir, "plugins");
-  const guardPluginPath = p.join(opencodePluginsDir, "bb-sandbox-guard.js");
-  const opencodeAgentsMdPath = p.join(opencodeConfigDir, "AGENTS.md");
 
   return {
     homeDir,
@@ -135,18 +207,26 @@ export function resolveInstallPaths(
     codexConfigPath,
     guardConfigPath,
     guardLogPath,
+    guardPluginDir,
+    guardPluginPackageJsonPath,
+    guardPluginEntryPath,
+    fsHelperPath,
+    launcherPath,
+    trustedBunfigPath,
+    reviewerEmptyDir,
     opencodeConfigDir,
     opencodeConfigPath,
-    opencodePluginsDir,
-    guardPluginPath,
-    opencodeAgentsMdPath,
   };
+}
+
+export function isExactPinnedOpencodeVersion(versionOutput: string | null): boolean {
+  if (!versionOutput) return false;
+  const match = versionOutput.match(/\bv?(\d+\.\d+\.\d+)\b/);
+  return match?.[1] === OPENCODE_PINNED_VERSION;
 }
 
 /**
  * Checks `whoami /groups` output for the Windows local Administrators group SID (S-1-5-32-544).
- * Present both when already elevated and on a split-token UAC admin account (where clicking "Yes"
- * in UAC grants elevation without requiring separate IT admin credentials).
  */
 export function parseWindowsAdminEligibility(whoamiGroupsOutput: string): {
   readonly inAdministratorsGroup: boolean;

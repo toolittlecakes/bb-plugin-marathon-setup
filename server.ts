@@ -30,6 +30,7 @@ const jobStateSchema = z.object({
       enabledPluginsCount: z.number(),
       skippedPluginsCount: z.number(),
       apiKeySaved: z.boolean(),
+      verified: z.boolean(),
     })
     .nullable(),
 });
@@ -41,8 +42,10 @@ const setupStatusSchema = z.object({
   unsupportedReason: z.string().nullable(),
   platform: z.string(),
   arch: z.string(),
+  remoteHostWarning: z.string().nullable(),
   opencode: z.object({
     installed: z.boolean(),
+    exactVersionMatch: z.boolean(),
     version: z.string().nullable(),
     binaryPath: z.string().nullable(),
   }),
@@ -57,12 +60,16 @@ const setupStatusSchema = z.object({
   }),
   guardPlugin: z.object({
     installed: z.boolean(),
+    integrityOk: z.boolean(),
+    launcherConfigured: z.boolean(),
     path: z.string().nullable(),
   }),
   bb: z.object({
     hasOpencodeApiKey: z.boolean(),
+    hasProjectConfigDisable: z.boolean(),
     acpOpencodeAvailable: z.boolean(),
     defaultProviderIsOpencode: z.boolean(),
+    personalProjectFound: z.boolean(),
     marathonPluginsEnabled: z.number(),
     marathonPluginsTotal: z.number(),
     missingPluginIds: z.array(z.string()),
@@ -91,7 +98,7 @@ export const rpcContract = defineRpcContract({
   setup_enable_elevated: {
     input: z.null(),
     output: z.union([
-      z.object({ ok: z.literal(true), mode: z.literal("elevated") }),
+      z.object({ ok: z.literal(true), mode: z.literal("elevated"), detail: z.string() }),
       z.object({ ok: z.literal(false), code: z.string(), message: z.string() }),
     ]),
   },
@@ -139,6 +146,7 @@ function formatResultSummary(out: RunInstallOutput): SetupJobState["result"] {
     enabledPluginsCount: out.enabledPlugins.length,
     skippedPluginsCount: out.skippedPlugins.length,
     apiKeySaved: out.apiKeySaved,
+    verified: out.verified,
   };
 }
 
@@ -193,8 +201,8 @@ export default async function plugin(bb: BbPluginApi) {
       void runFullSetup(
         bb,
         {
-          apiKey: input?.apiKey,
-          forceReinstall: input?.forceReinstall,
+          apiKey: input.apiKey,
+          forceReinstall: input.forceReinstall,
         },
         onProgress,
       )
@@ -205,7 +213,7 @@ export default async function plugin(bb: BbPluginApi) {
               status: "succeeded",
               jobId,
               step: "done",
-              message: "Готово! OpenCode, песочница и плагины BB настроены.",
+              message: "Готово! OpenCode, OS-песочница и guard-лаунчер проверены.",
               percent: 100,
               errorCode: null,
               errorMessage: null,
@@ -256,7 +264,7 @@ export default async function plugin(bb: BbPluginApi) {
         };
       }
       bb.realtime.publish("setup-progress", { job });
-      return { ok: true as const, mode: res.value.mode };
+      return { ok: true as const, mode: res.value.mode, detail: res.value.detail };
     },
 
     async setup_start_welcome_chat() {
@@ -279,7 +287,7 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Inspect AI Marathon onboarding setup status",
       commands: {
         status: cliCommand({
-          summary: "Show current OpenCode, OS sandbox, guard plugin and BB status",
+          summary: "Show current OpenCode, OS sandbox, guard launcher and BB status",
           options: {
             json: {
               type: "boolean",
@@ -297,9 +305,9 @@ export default async function plugin(bb: BbPluginApi) {
             const stdout =
               [
                 `Platform: ${snapshot.platform} (${snapshot.arch})`,
-                `OpenCode: ${snapshot.opencode.installed ? snapshot.opencode.version ?? "installed" : "not installed"}`,
+                `OpenCode: ${snapshot.opencode.exactVersionMatch ? snapshot.opencode.version ?? "2.5.1" : snapshot.opencode.version ?? "not installed"}`,
                 `Codex sandbox: ${snapshot.codexSandbox.installed ? snapshot.codexSandbox.version ?? "installed" : "not installed"}${snapshot.codexSandbox.windowsMode ? ` [windows:${snapshot.codexSandbox.windowsMode}]` : ""}`,
-                `Guard plugin: ${snapshot.guardPlugin.installed ? "installed" : "missing"}`,
+                `Guard & launcher: ${snapshot.guardPlugin.integrityOk && snapshot.guardPlugin.launcherConfigured ? "verified" : "incomplete"}`,
                 `OpenCode Go API key: ${snapshot.bb.hasOpencodeApiKey ? "configured" : "not set (free mode)"}`,
                 `BB plugins: ${snapshot.bb.marathonPluginsEnabled}/${snapshot.bb.marathonPluginsTotal}`,
                 `Ready for chat: ${snapshot.readyForChat ? "yes" : "no"}`,

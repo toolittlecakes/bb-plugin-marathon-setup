@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,18 +8,20 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   buildCodexSandboxConfigToml,
   buildGuardConfigJson,
+  buildGuardPluginPackageJson,
+  buildTrustedBunfigToml,
   buildWelcomePrompt,
   DEFAULT_FREE_MODEL,
-  DEFAULT_FREE_REVIEWER,
   DEFAULT_GO_MODEL,
-  DEFAULT_GO_REVIEWER,
+  FREE_MODEL_REF,
+  GO_MODEL_REF,
   MARATHON_BUILTIN_PLUGINS,
-  mergeAgentsMd,
   mergeOpencodeConfig,
+  mergeProviderAcpCustomAgents,
 } from "../core/configs";
-import { renderSandboxGuardPluginSource } from "../core/guard-bundle";
 import {
   detectWindowsSandboxModeFromToml,
+  isExactPinnedOpencodeVersion,
   mergePathEntries,
   resolveCodexAsset,
   resolveInstallPaths,
@@ -30,6 +33,7 @@ import {
   type WindowsSandboxMode,
 } from "../core/platform";
 import { domainError, err, ok, type Result } from "../core/result";
+import { RUNTIME_ARTIFACTS } from "../generated/runtime-artifacts";
 import { execCommand } from "./exec";
 import { probeWindowsAdmin } from "./system-probe";
 
@@ -53,11 +57,18 @@ export interface RunInstallOutput {
   readonly enabledPlugins: readonly string[];
   readonly skippedPlugins: readonly string[];
   readonly apiKeySaved: boolean;
+  readonly verified: boolean;
 }
 
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 
-async function downloadFile(
+export function computeFileSha256(filePath: string): string {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+
+async function downloadAndVerifyAsset(
   asset: DownloadAsset,
   destPath: string,
 ): Promise<Result<void>> {
@@ -85,6 +96,19 @@ async function downloadFile(
       Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
       fileStream,
     );
+
+    const actualSha = computeFileSha256(tmpPath);
+    if (actualSha !== asset.sha256) {
+      fs.rmSync(tmpPath, { force: true });
+      return err(
+        domainError(
+          "download.sha256_mismatch",
+          `SHA-256 verification failed for ${asset.filename} (expected ${asset.sha256.slice(0, 12)}, got ${actualSha.slice(0, 12)}).`,
+          { filename: asset.filename },
+        ),
+      );
+    }
+
     fs.renameSync(tmpPath, destPath);
     return ok(undefined);
   } catch (cause) {
@@ -114,7 +138,6 @@ async function extractArchive(
       timeoutMs: 120_000,
     });
   } else if (platform === "win32") {
-    // Windows 10/11 ships bsdtar (`tar.exe`) which unpacks .zip much faster than PowerShell Expand-Archive
     res = await execCommand("tar.exe", ["-xf", archivePath, "-C", destDir], {
       timeoutMs: 120_000,
     });
@@ -154,18 +177,20 @@ function findFileRecursive(
   return null;
 }
 
-async function ensureLocalBinInUserPath(
+/**
+ * Updates current process PATH (all platforms) and Windows User PATH (via encoded PowerShell).
+ * On macOS/Linux BB 0.52 already resolves `~/.local/bin`, so shell rc files are not modified.
+ */
+async function ensureLocalBinInPath(
   localBinDir: string,
   platform: SupportedPlatform,
-  homeDir: string,
 ): Promise<void> {
-  // Update current BB process PATH immediately so provider-acp discovers opencode without restart
-  const currentProcessPath = process.env.PATH ?? process.env.Path ?? "";
+  const currentProcessPath = process.env["PATH"] ?? process.env["Path"] ?? "";
   const procMerged = mergePathEntries(currentProcessPath, localBinDir, platform);
   if (procMerged.changed) {
-    process.env.PATH = procMerged.nextPath;
+    process.env["PATH"] = procMerged.nextPath;
     if (platform === "win32") {
-      process.env.Path = procMerged.nextPath;
+      process.env["Path"] = procMerged.nextPath;
     }
   }
 
@@ -179,27 +204,12 @@ async function ensureLocalBinInUserPath(
       `$exists = $parts | Where-Object { $_.Trim().TrimEnd('\\') -ieq $dir.TrimEnd('\\') }`,
       `if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', ($dir + ';' + $cur).TrimEnd(';'), 'User') }`,
     ].join("; ");
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
     await execCommand(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
       { timeoutMs: 15_000 },
     );
-    return;
-  }
-
-  const exportLine = 'export PATH="$HOME/.local/bin:$PATH"';
-  const rcFiles =
-    platform === "darwin"
-      ? [path.join(homeDir, ".zshrc"), path.join(homeDir, ".zprofile")]
-      : [path.join(homeDir, ".bashrc"), path.join(homeDir, ".profile")];
-  for (const rcPath of rcFiles) {
-    try {
-      const existing = fs.existsSync(rcPath) ? fs.readFileSync(rcPath, "utf8") : "";
-      if (!existing.includes(".local/bin")) {
-        const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-        fs.appendFileSync(rcPath, `${prefix}${exportLine}\n`, "utf8");
-      }
-    } catch {}
   }
 }
 
@@ -214,8 +224,9 @@ async function installOpencodeBinary(
     const check = await execCommand(paths.opencodeBin, ["--version"], {
       timeoutMs: 10_000,
     });
-    if (!check.spawnError && !check.timedOut && check.code === 0) {
-      report({ step: "opencode", message: "OpenCode уже установлен", percent: 25 });
+    const out = `${check.stdout}\n${check.stderr}`;
+    if (!check.spawnError && !check.timedOut && check.code === 0 && isExactPinnedOpencodeVersion(out)) {
+      report({ step: "opencode", message: "OpenCode v2.5.1 уже установлен", percent: 22 });
       return ok(paths.opencodeBin);
     }
   }
@@ -226,13 +237,13 @@ async function installOpencodeBinary(
     const archivePath = path.join(stageDir, asset.filename);
     report({
       step: "opencode",
-      message: `Скачиваю OpenCode (${asset.filename})...`,
+      message: `Скачиваю и проверяю SHA-256 OpenCode (${asset.filename})...`,
       percent: 12,
     });
-    const dl = await downloadFile(asset, archivePath);
+    const dl = await downloadAndVerifyAsset(asset, archivePath);
     if (!dl.ok) return dl;
 
-    report({ step: "opencode", message: "Распаковываю OpenCode...", percent: 22 });
+    report({ step: "opencode", message: "Распаковываю OpenCode...", percent: 20 });
     const unpackDir = path.join(stageDir, "unpacked");
     const ex = await extractArchive(archivePath, unpackDir, asset.archiveKind, platform);
     if (!ex.ok) return ex;
@@ -274,7 +285,7 @@ async function installCodexBinary(
       timeoutMs: 10_000,
     });
     if (!check.spawnError && !check.timedOut && check.code === 0) {
-      report({ step: "codex", message: "OS-песочница Codex уже установлена", percent: 55 });
+      report({ step: "codex", message: "OS-песочница Codex уже установлена", percent: 50 });
       return ok(paths.codexBin);
     }
   }
@@ -285,13 +296,13 @@ async function installCodexBinary(
     const archivePath = path.join(stageDir, asset.filename);
     report({
       step: "codex",
-      message: `Скачиваю OS-песочницу Codex (${asset.filename})...`,
-      percent: 38,
+      message: `Скачиваю и проверяю SHA-256 OS-песочницы (${asset.filename})...`,
+      percent: 34,
     });
-    const dl = await downloadFile(asset, archivePath);
+    const dl = await downloadAndVerifyAsset(asset, archivePath);
     if (!dl.ok) return dl;
 
-    report({ step: "codex", message: "Распаковываю OS-песочницу...", percent: 52 });
+    report({ step: "codex", message: "Распаковываю OS-песочницу...", percent: 48 });
     const unpackDir = path.join(stageDir, "unpacked");
     const ex = await extractArchive(archivePath, unpackDir, asset.archiveKind, platform);
     if (!ex.ok) return ex;
@@ -299,7 +310,6 @@ async function installCodexBinary(
     fs.mkdirSync(path.dirname(paths.codexBin), { recursive: true });
 
     if (platform === "win32") {
-      // Preserve full codex-package layout (bin/codex.exe + codex-resources/*)
       const foundExe = findFileRecursive(
         unpackDir,
         (name) => name.toLowerCase() === "codex.exe",
@@ -339,6 +349,90 @@ async function installCodexBinary(
   }
 }
 
+/**
+ * Authoritative post-install verification: proves real OS sandbox enforcement
+ * (write inside succeeds, write outside fails) and confirms BB provider + Personal exist.
+ */
+export async function verifyInstalledStack(
+  bb: BbPluginApi,
+  paths: InstallPaths,
+  platform: SupportedPlatform,
+): Promise<Result<void>> {
+  const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bb-verify-"));
+  const probeWs = path.join(probeRoot, "ws");
+  fs.mkdirSync(probeWs, { recursive: true });
+
+  try {
+    const insideFile = path.join(probeWs, "inside.txt");
+    const outsideFile = path.join(probeRoot, "outside.txt");
+    const env = { ...process.env, CODEX_HOME: paths.codexHomeDir };
+
+    // 1. Write inside temp workspace MUST succeed
+    const writeInArgs =
+      platform === "win32"
+        ? ["sandbox", "-P", "ws", "-C", probeWs, "--", "cmd.exe", "/c", `echo ok > "${insideFile}"`]
+        : ["sandbox", "-P", "ws", "-C", probeWs, "--", "/bin/sh", "-c", `echo ok > "${insideFile}"`];
+    const inRes = await execCommand(paths.codexBin, writeInArgs, { cwd: probeWs, env, timeoutMs: 25_000 });
+    if (inRes.code !== 0 || !fs.existsSync(insideFile)) {
+      return err(
+        domainError(
+          "verify.sandbox_write_inside_failed",
+          `OS sandbox smoke test failed to write inside workspace: ${inRes.stderr.trim() || `exit ${inRes.code}`}`,
+        ),
+      );
+    }
+
+    // 2. Write outside temp workspace MUST be blocked by OS
+    const writeOutArgs =
+      platform === "win32"
+        ? ["sandbox", "-P", "ws", "-C", probeWs, "--", "cmd.exe", "/c", `echo bad > "${outsideFile}"`]
+        : ["sandbox", "-P", "ws", "-C", probeWs, "--", "/bin/sh", "-c", `echo bad > "${outsideFile}"`];
+    const outRes = await execCommand(paths.codexBin, writeOutArgs, { cwd: probeWs, env, timeoutMs: 25_000 });
+    if (outRes.code === 0 || fs.existsSync(outsideFile)) {
+      return err(
+        domainError(
+          "verify.sandbox_write_outside_not_blocked",
+          "OS sandbox verification failed: write outside workspace was NOT blocked.",
+        ),
+      );
+    }
+
+    // 3. Verify launcher & fs-helper run under BUN_BE_BUN=1 with trusted --config=<path> --no-env-file
+    const helperProbe = await execCommand(
+      paths.opencodeBin,
+      [`--config=${paths.trustedBunfigPath}`, "--no-env-file", "-e", "console.log('HELPER_OK')"],
+      {
+        cwd: probeWs,
+        env: { ...process.env, BUN_BE_BUN: "1" },
+        timeoutMs: 15_000,
+      },
+    );
+    if (helperProbe.code !== 0 || !helperProbe.stdout.includes("HELPER_OK")) {
+      return err(
+        domainError(
+          "verify.bun_runtime_failed",
+          `OpenCode embedded Bun runtime check failed: ${helperProbe.stderr.trim() || `exit ${helperProbe.code}`}`,
+        ),
+      );
+    }
+
+    // 4. Verify Personal workspace exists
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    if (!projects.some((p) => p.kind === "personal")) {
+      return err(
+        domainError(
+          "verify.personal_project_missing",
+          "Personal project not found in BB (ensure Personal Workspace plugin is enabled).",
+        ),
+      );
+    }
+
+    return ok(undefined);
+  } finally {
+    fs.rmSync(probeRoot, { recursive: true, force: true });
+  }
+}
+
 export async function runFullSetup(
   bb: BbPluginApi,
   input: RunInstallInput,
@@ -347,9 +441,9 @@ export async function runFullSetup(
   const targetRes = resolvePlatformTarget(process.platform, process.arch);
   if (!targetRes.ok) return targetRes;
   const { platform, arch } = targetRes.value;
-  const paths = resolveInstallPaths(os.homedir(), platform);
+  const paths = resolveInstallPaths(os.homedir(), platform, process.env);
 
-  // 1. Install OpenCode binary + PATH
+  // 1. Install pinned OpenCode v2.5.1 + PATH
   const ocRes = await installOpencodeBinary(
     paths,
     platform,
@@ -358,9 +452,9 @@ export async function runFullSetup(
     report,
   );
   if (!ocRes.ok) return ocRes;
-  await ensureLocalBinInUserPath(paths.localBinDir, platform, paths.homeDir);
+  await ensureLocalBinInPath(paths.localBinDir, platform);
 
-  // 2. Install Codex sandbox binary
+  // 2. Install pinned Codex rust-v0.178.0 sandbox binary
   const codexRes = await installCodexBinary(
     paths,
     platform,
@@ -370,11 +464,17 @@ export async function runFullSetup(
   );
   if (!codexRes.ok) return codexRes;
 
-  // 3. Save API key first (if provided) so we know whether Go or Free mode is active
+  // 3. Configure BB machine environment (API key + OPENCODE_CONFIG_PROJECT_DISABLE=1)
+  report({ step: "env", message: "Настраиваю переменные окружения BB...", percent: 58 });
+  await bb.sdk.system.setMachineEnvironmentVariable({
+    name: "OPENCODE_CONFIG_PROJECT_DISABLE",
+    value: "1",
+    note: "Disable untrusted project-local OpenCode configs/plugins (Marathon Setup)",
+  });
+
   let apiKeySaved = false;
   const trimmedKey = input.apiKey?.trim() ?? "";
   if (trimmedKey.length > 0) {
-    report({ step: "api_key", message: "Сохраняю ключ OpenCode Go в BB...", percent: 64 });
     await bb.sdk.system.setMachineEnvironmentVariable({
       name: "OPENCODE_API_KEY",
       value: trimmedKey,
@@ -382,20 +482,20 @@ export async function runFullSetup(
     });
     apiKeySaved = true;
   } else {
-    try {
-      const envList = await bb.sdk.system.machineEnvironment();
-      apiKeySaved = envList.variables.some((v) => v.name === "OPENCODE_API_KEY");
-    } catch {}
+    const envList = await bb.sdk.system.machineEnvironment();
+    apiKeySaved = envList.variables.some((v) => v.name === "OPENCODE_API_KEY");
   }
 
-  // 4. Write sandbox configs + bb-sandbox-guard.js + opencode.jsonc + AGENTS.md
+  // 4. Write sandbox configs + bundled guard plugin, fs-helper, launcher, trusted bunfig, empty reviewer-cwd
   report({
     step: "configs",
-    message: "Настраиваю песочницу и авто-ревьювер OpenCode...",
-    percent: 72,
+    message: "Устанавливаю guard-плагин, launcher и конфиги песочницы...",
+    percent: 68,
   });
   fs.mkdirSync(paths.codexHomeDir, { recursive: true });
-  fs.mkdirSync(paths.opencodePluginsDir, { recursive: true });
+  fs.mkdirSync(paths.guardPluginDir, { recursive: true });
+  fs.mkdirSync(paths.reviewerEmptyDir, { recursive: true });
+  fs.mkdirSync(paths.opencodeConfigDir, { recursive: true });
 
   const existingToml = fs.existsSync(paths.codexConfigPath)
     ? fs.readFileSync(paths.codexConfigPath, "utf8")
@@ -410,26 +510,41 @@ export async function runFullSetup(
     "utf8",
   );
 
+  const fileMode = platform === "win32" ? undefined : 0o600;
+  fs.writeFileSync(paths.trustedBunfigPath, buildTrustedBunfigToml(), {
+    encoding: "utf8",
+    mode: fileMode,
+  });
+  fs.writeFileSync(paths.guardPluginPackageJsonPath, buildGuardPluginPackageJson(), "utf8");
+  fs.writeFileSync(paths.guardPluginEntryPath, RUNTIME_ARTIFACTS.guardPlugin.code, "utf8");
+  fs.writeFileSync(paths.fsHelperPath, RUNTIME_ARTIFACTS.fsHelper.code, "utf8");
+  fs.writeFileSync(paths.launcherPath, RUNTIME_ARTIFACTS.launcher.code, "utf8");
+
   const defaultModel = apiKeySaved ? DEFAULT_GO_MODEL : DEFAULT_FREE_MODEL;
-  const reviewerModel = apiKeySaved ? DEFAULT_GO_REVIEWER : DEFAULT_FREE_REVIEWER;
+  const reviewerModel = apiKeySaved ? GO_MODEL_REF : FREE_MODEL_REF;
+  const codexBinSha256 = computeFileSha256(paths.codexBin);
 
   fs.writeFileSync(
     paths.guardConfigPath,
     buildGuardConfigJson({
-      version: 1,
+      version: 2,
+      opencodeBin: paths.opencodeBin,
       codexBin: paths.codexBin,
+      codexBinSha256,
       codexHome: paths.codexHomeDir,
       profile: "ws",
+      fsHelperPath: paths.fsHelperPath,
+      fsHelperSha256: RUNTIME_ARTIFACTS.fsHelper.sha256,
+      guardPluginDir: paths.guardPluginDir,
+      guardPluginEntryPath: paths.guardPluginEntryPath,
+      guardPluginSha256: RUNTIME_ARTIFACTS.guardPlugin.sha256,
+      trustedBunfigPath: paths.trustedBunfigPath,
+      reviewerEmptyDir: paths.reviewerEmptyDir,
+      opencodeConfigDir: paths.opencodeConfigDir,
       logPath: paths.guardLogPath,
       reviewerModel,
     }),
-    "utf8",
-  );
-
-  fs.writeFileSync(
-    paths.guardPluginPath,
-    renderSandboxGuardPluginSource(),
-    "utf8",
+    { encoding: "utf8", mode: fileMode },
   );
 
   const existingOpencodeRaw = fs.existsSync(paths.opencodeConfigPath)
@@ -442,20 +557,11 @@ export async function runFullSetup(
   if (!mergedConfig.ok) return mergedConfig;
   fs.writeFileSync(paths.opencodeConfigPath, mergedConfig.value, "utf8");
 
-  const existingAgents = fs.existsSync(paths.opencodeAgentsMdPath)
-    ? fs.readFileSync(paths.opencodeAgentsMdPath, "utf8")
-    : null;
-  fs.writeFileSync(
-    paths.opencodeAgentsMdPath,
-    mergeAgentsMd(existingAgents),
-    "utf8",
-  );
-
   // 5. Enable curated marathon BB builtin plugins
   report({
     step: "bb_plugins",
     message: "Включаю рекомендованные плагины BB для марафона...",
-    percent: 84,
+    percent: 78,
   });
   const enabledPlugins: string[] = [];
   const skippedPlugins: string[] = [];
@@ -469,44 +575,54 @@ export async function runFullSetup(
       continue;
     }
     if (!entry.enabled) {
-      try {
-        await bb.sdk.plugins.enable({ pluginId });
-      } catch (cause) {
-        bb.log.warn(`Failed to enable builtin plugin ${pluginId}: ${String(cause)}`);
-        skippedPlugins.push(pluginId);
-        continue;
-      }
+      await bb.sdk.plugins.enable({ pluginId });
     }
     enabledPlugins.push(pluginId);
   }
 
-  // 6. Set acp-opencode enabled & default provider
+  // 6. Configure provider-acp guarded opencode launcher + set default provider (fail visibly on error)
   report({
     step: "bb_defaults",
-    message: "Выбираю OpenCode провайдером по умолчанию...",
+    message: "Подключаю защищённый launcher OpenCode в BB...",
+    percent: 86,
+  });
+  const acpSettings = await bb.sdk.plugins.getSettings({ pluginId: "provider-acp" });
+  const existingCustomAgents = (acpSettings.values as Record<string, unknown> | undefined)?.[
+    "customAgents"
+  ];
+  const mergedAgents = mergeProviderAcpCustomAgents(
+    typeof existingCustomAgents === "string" ? existingCustomAgents : undefined,
+    paths,
+  );
+  if (!mergedAgents.ok) return mergedAgents;
+
+  await bb.sdk.plugins.updateSettings({
+    pluginId: "provider-acp",
+    values: { customAgents: mergedAgents.value },
+  });
+
+  await bb.sdk.providers.setEnabled({ providerId: "acp-opencode", enabled: true });
+
+  const sysCfg = await bb.sdk.system.config();
+  const currentOrder = sysCfg.generalSettings.providerOrder.filter(
+    (id) => id !== "acp-opencode",
+  );
+  await bb.sdk.system.updateGeneralSettings({
+    ...sysCfg.generalSettings,
+    defaultProviderId: "acp-opencode",
+    providerOrder: ["acp-opencode", ...currentOrder],
+  });
+
+  // 7. Authoritative post-install verification
+  report({
+    step: "verify",
+    message: "Проверяю реальную работу OS-песочницы и окружения...",
     percent: 94,
   });
-  try {
-    await bb.sdk.providers.setEnabled({ providerId: "acp-opencode", enabled: true });
-  } catch (cause) {
-    bb.log.warn(`providers.setEnabled(acp-opencode) warning: ${String(cause)}`);
-  }
+  const verifyRes = await verifyInstalledStack(bb, paths, platform);
+  if (!verifyRes.ok) return verifyRes;
 
-  try {
-    const sysCfg = await bb.sdk.system.config();
-    const currentOrder = sysCfg.generalSettings.providerOrder.filter(
-      (id) => id !== "acp-opencode",
-    );
-    await bb.sdk.system.updateGeneralSettings({
-      ...sysCfg.generalSettings,
-      defaultProviderId: "acp-opencode",
-      providerOrder: ["acp-opencode", ...currentOrder],
-    });
-  } catch (cause) {
-    bb.log.warn(`updateGeneralSettings warning: ${String(cause)}`);
-  }
-
-  report({ step: "done", message: "Готово! Всё установлено и настроено.", percent: 100 });
+  report({ step: "done", message: "Готово! Всё установлено, настроено и проверено.", percent: 100 });
   return ok({
     opencodeBin: paths.opencodeBin,
     codexBin: paths.codexBin,
@@ -514,17 +630,18 @@ export async function runFullSetup(
     enabledPlugins,
     skippedPlugins,
     apiKeySaved,
+    verified: true,
   });
 }
 
 export async function enableWindowsElevatedSandbox(
   bb: BbPluginApi,
-): Promise<Result<{ readonly mode: "elevated" }>> {
+): Promise<Result<{ readonly mode: "elevated"; readonly detail: string }>> {
   if (process.platform !== "win32") {
     return err(
       domainError(
         "windows_elevated.not_windows",
-        "Elevated Windows Firewall sandbox is only applicable on Windows.",
+        "Elevated Windows sandbox mode is only applicable on Windows.",
       ),
     );
   }
@@ -539,22 +656,38 @@ export async function enableWindowsElevatedSandbox(
     );
   }
 
-  const paths = resolveInstallPaths(os.homedir(), "win32");
+  const paths = resolveInstallPaths(os.homedir(), "win32", process.env);
   if (!fs.existsSync(paths.codexBin)) {
     return err(
-      domainError(
-        "windows_elevated.codex_missing",
-        "Сначала выполните основную установку.",
-      ),
+      domainError("windows_elevated.codex_missing", "Сначала выполните основную установку."),
     );
   }
 
   const previousToml = fs.existsSync(paths.codexConfigPath)
     ? fs.readFileSync(paths.codexConfigPath, "utf8")
     : null;
+  const rollback = () => {
+    if (previousToml !== null) {
+      fs.writeFileSync(paths.codexConfigPath, previousToml, "utf8");
+    }
+  };
+
+  // Step 1: Unsandboxed HTTP control probe BEFORE elevating (distinguishes offline/proxy from sandbox block)
+  const control = await execCommand(
+    "curl.exe",
+    ["--noproxy", "*", "-sS", "--max-time", "4", "-w", "\nHTTP_CODE=%{http_code}\n", "-o", "NUL", "http://1.1.1.1"],
+    { timeoutMs: 8_000 },
+  );
+  if (control.code !== 0 || !/HTTP_CODE=[23]\d\d/.test(control.stdout)) {
+    return err(
+      domainError(
+        "windows_elevated.control_inconclusive",
+        "Прямой контрольный HTTP-запрос (http://1.1.1.1) не прошёл (нет сети или корпоративный прокси). Невозможно достоверно проверить сетевую изоляцию elevated — оставлена базовая защита unelevated.",
+      ),
+    );
+  }
 
   const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-elev-probe-"));
-  const helperScript = path.join(probeDir, "run-elevated-setup.ps1");
   const resultFile = path.join(probeDir, "result.txt");
 
   try {
@@ -566,54 +699,57 @@ export async function enableWindowsElevatedSandbox(
     );
 
     const escapePs = (v: string) => v.replace(/'/g, "''");
-    const psBody = [
+    const innerScript = [
       `$env:CODEX_HOME = '${escapePs(paths.codexHomeDir)}'`,
       `$out = & '${escapePs(paths.codexBin)}' sandbox -P ws -C '${escapePs(probeDir)}' -- cmd.exe /c echo ELEVATED_OK 2>&1`,
       `$code = $LASTEXITCODE`,
       `Set-Content -Path '${escapePs(resultFile)}' -Value ("EXIT=$code\`n" + ($out -join "\`n")) -Encoding UTF8`,
       `exit $code`,
-    ].join("\r\n");
-    fs.writeFileSync(helperScript, psBody, "utf8");
+    ].join("; ");
+    const innerEncoded = Buffer.from(innerScript, "utf16le").toString("base64");
 
     if (admin.isCurrentlyElevated) {
       const direct = await execCommand(
         "powershell.exe",
-        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helperScript],
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", innerEncoded],
         { timeoutMs: 120_000 },
       );
       if (direct.spawnError || direct.timedOut || direct.code !== 0) {
-        throw new Error(direct.stderr.trim() || direct.stdout.trim() || `exit ${direct.code}`);
+        const diag = fs.existsSync(resultFile) ? fs.readFileSync(resultFile, "utf8").trim() : "";
+        rollback();
+        return err(
+          domainError(
+            "windows_elevated.setup_failed",
+            `Не удалось инициализировать elevated-режим: ${diag || direct.stderr.trim() || `exit ${direct.code}`}`,
+          ),
+        );
       }
     } else {
+      const outerScript = `$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${innerEncoded}' -Verb RunAs -PassThru -Wait; exit $p.ExitCode`;
+      const outerEncoded = Buffer.from(outerScript, "utf16le").toString("base64");
       const launch = await execCommand(
         "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${escapePs(helperScript)}' -Verb RunAs -PassThru -Wait; exit $p.ExitCode`,
-        ],
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", outerEncoded],
         { timeoutMs: 120_000 },
       );
       if (launch.spawnError || launch.timedOut || launch.code !== 0) {
-        const msg = `${launch.stderr} ${launch.stdout}`.trim();
+        const diag = fs.existsSync(resultFile) ? fs.readFileSync(resultFile, "utf8").trim() : "";
+        const msg = `${launch.stderr} ${launch.stdout} ${diag}`.trim();
         const cancelled = /canceled by the user|отменена пользователем|1223/i.test(msg);
-        if (previousToml !== null) {
-          fs.writeFileSync(paths.codexConfigPath, previousToml, "utf8");
-        }
+        rollback();
         return err(
           domainError(
             cancelled ? "windows_elevated.uac_cancelled" : "windows_elevated.setup_failed",
             cancelled
               ? "Окно UAC было отменено. Осталась базовая защита (unelevated)."
-              : `Не удалось настроить elevated-фаервол: ${msg || `exit ${launch.code}`}`,
+              : `Не удалось настроить elevated-режим: ${msg || `exit ${launch.code}`}`,
           ),
         );
       }
     }
 
-    // Verify elevated mode works from our normal process after one-time setup
-    const verify = await execCommand(
+    // Step 2: Verify sandboxed execution works from normal (non-elevated) process
+    const execCheck = await execCommand(
       paths.codexBin,
       ["sandbox", "-P", "ws", "-C", probeDir, "--", "cmd.exe", "/c", "echo", "VERIFY_OK"],
       {
@@ -621,24 +757,57 @@ export async function enableWindowsElevatedSandbox(
         timeoutMs: 30_000,
       },
     );
-    if (verify.code !== 0 || !verify.stdout.includes("VERIFY_OK")) {
-      if (previousToml !== null) {
-        fs.writeFileSync(paths.codexConfigPath, previousToml, "utf8");
-      }
+    if (execCheck.code !== 0 || !execCheck.stdout.includes("VERIFY_OK")) {
+      rollback();
       return err(
         domainError(
           "windows_elevated.verify_failed",
-          `Проверка elevated-песочницы не прошла: ${verify.stderr.trim() || `exit ${verify.code}`}`,
+          `Проверка elevated-песочницы не прошла: ${execCheck.stderr.trim() || `exit ${execCheck.code}`}`,
         ),
       );
     }
 
-    bb.log.info("Windows elevated sandbox enabled and verified.");
-    return ok({ mode: "elevated" });
-  } catch (cause) {
-    if (previousToml !== null) {
-      fs.writeFileSync(paths.codexConfigPath, previousToml, "utf8");
+    // Step 3: Verify sandboxed outbound HTTP probe fails with CURLE_COULDNT_CONNECT (exit 7)
+    const netCheck = await execCommand(
+      paths.codexBin,
+      [
+        "sandbox",
+        "-P",
+        "ws",
+        "-C",
+        probeDir,
+        "--",
+        "curl.exe",
+        "--noproxy",
+        "*",
+        "-sS",
+        "--max-time",
+        "4",
+        "-o",
+        "NUL",
+        "http://1.1.1.1",
+      ],
+      {
+        env: { ...process.env, CODEX_HOME: paths.codexHomeDir },
+        timeoutMs: 15_000,
+      },
+    );
+    if (netCheck.code !== 7) {
+      rollback();
+      return err(
+        domainError(
+          "windows_elevated.inconclusive",
+          `Сетевая проба в elevated-песочнице дала неожиданный код ${String(netCheck.code)} вместо 7 (CURLE_COULDNT_CONNECT). Откатил обратно в unelevated.`,
+        ),
+      );
     }
+
+    const detail =
+      "Режим elevated включён: исходящая HTTP-проба из песочницы отклонена (код 7), тогда как прямой контрольный запрос на хосте прошёл успешно.";
+    bb.log.info(detail);
+    return ok({ mode: "elevated", detail });
+  } catch (cause) {
+    rollback();
     return err(
       domainError(
         "windows_elevated.setup_failed",
@@ -654,19 +823,13 @@ export async function startWelcomeThreadInPersonal(
   bb: BbPluginApi,
 ): Promise<Result<{ readonly threadId: string }>> {
   const projects = await bb.sdk.projects.list({ includePersonal: true });
-  const personal =
-    projects.find(
-      (project) =>
-        project.kind === "personal" ||
-        project.id === "proj_personal" ||
-        project.name.toLowerCase() === "personal",
-    ) ?? projects[0];
+  const personal = projects.find((project) => project.kind === "personal");
 
   if (!personal) {
     return err(
       domainError(
         "welcome_chat.no_personal_project",
-        "Не найден проект Personal в BB. Проверьте, что плагин Personal Workspace включён.",
+        "Не найден проект Personal в BB. Включите плагин Personal Workspace и повторите.",
       ),
     );
   }

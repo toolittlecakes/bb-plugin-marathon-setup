@@ -21,8 +21,9 @@
     "README.md"
   ],
   "scripts": {
+    "build:runtime": "bun run scripts/build-runtime.ts",
     "typecheck": "tsc --noEmit",
-    "build": "bb plugin build",
+    "build": "bun run scripts/build-runtime.ts && bb plugin build",
     "test": "bun test"
   },
   "bb": {

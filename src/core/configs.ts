@@ -1,16 +1,37 @@
-import type { SupportedPlatform, WindowsSandboxMode } from "./platform";
+import type { InstallPaths, SupportedPlatform, WindowsSandboxMode } from "./platform";
 import { domainError, err, ok, type Result } from "./result";
 
-export const DEFAULT_GO_MODEL = "opencode-go/deepseek-v4.1-flash";
-export const DEFAULT_FREE_MODEL = "opencode/deepseek-v4.1-flash-free";
-export const DEFAULT_GO_REVIEWER = {
+export interface ModelRef {
+  readonly providerID: string;
+  readonly id: string;
+}
+
+export const GO_MODEL_REF: ModelRef = {
   providerID: "opencode-go",
   id: "deepseek-v4.1-flash",
-} as const;
-export const DEFAULT_FREE_REVIEWER = {
+};
+
+export const FREE_MODEL_REF: ModelRef = {
   providerID: "opencode",
   id: "deepseek-v4.1-flash-free",
-} as const;
+};
+
+export function formatModelId(ref: ModelRef): string {
+  return `${ref.providerID}/${ref.id}`;
+}
+
+export const DEFAULT_GO_MODEL = formatModelId(GO_MODEL_REF);
+export const DEFAULT_FREE_MODEL = formatModelId(FREE_MODEL_REF);
+
+export const OPENCODE_BUILTIN_AGENT_IDS = [
+  "build",
+  "plan",
+  "general",
+  "explore",
+  "compaction",
+  "title",
+  "summary",
+] as const;
 
 export const MARATHON_BUILTIN_PLUGINS = [
   "provider-acp",
@@ -31,18 +52,23 @@ export const MARATHON_BUILTIN_PLUGINS = [
   "keep-awake",
 ] as const;
 
-export interface ReviewerModelRef {
-  readonly providerID: string;
-  readonly id: string;
-}
-
 export interface GuardConfigFile {
-  readonly version: 1;
+  readonly version: 2;
+  readonly opencodeBin: string;
   readonly codexBin: string;
+  readonly codexBinSha256: string;
   readonly codexHome: string;
   readonly profile: "ws";
+  readonly fsHelperPath: string;
+  readonly fsHelperSha256: string;
+  readonly guardPluginDir: string;
+  readonly guardPluginEntryPath: string;
+  readonly guardPluginSha256: string;
+  readonly trustedBunfigPath: string;
+  readonly reviewerEmptyDir: string;
+  readonly opencodeConfigDir: string;
   readonly logPath: string;
-  readonly reviewerModel: ReviewerModelRef;
+  readonly reviewerModel: ModelRef;
 }
 
 export function buildCodexSandboxConfigToml(
@@ -64,16 +90,39 @@ export function buildCodexSandboxConfigToml(
   return lines.join("\n");
 }
 
+export function buildTrustedBunfigToml(): string {
+  return [
+    "# Trusted minimal Bun config for BB Marathon Setup launcher & sandbox helper",
+    "preload = []",
+    "",
+  ].join("\n");
+}
+
+export function buildGuardPluginPackageJson(): string {
+  return `${JSON.stringify(
+    {
+      name: "bb-sandbox-guard",
+      version: "2.0.0",
+      type: "module",
+      main: "./index.js",
+      exports: { ".": "./index.js" },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
 export function buildGuardConfigJson(config: GuardConfigFile): string {
   return `${JSON.stringify(config, null, 2)}\n`;
 }
 
 /**
- * Strips single-line (`//`) and block (`/* ... *\/`) comments as well as trailing commas
- * outside string literals so JSONC configs can be parsed reliably without extra dependencies.
+ * Strips single-line (`//`) comments, block (`/* ... *\/`) comments, AND trailing commas
+ * inside a single string-aware state machine so string literals (including URLs and
+ * comma+brace sequences inside strings) are never corrupted.
  */
 export function stripJsoncComments(raw: string): string {
-  let out = "";
+  let noComments = "";
   let inString = false;
   let escape = false;
   let i = 0;
@@ -83,7 +132,7 @@ export function stripJsoncComments(raw: string): string {
     const next = raw[i + 1];
 
     if (inString) {
-      out += ch;
+      noComments += ch;
       if (escape) {
         escape = false;
       } else if (ch === "\\") {
@@ -97,7 +146,7 @@ export function stripJsoncComments(raw: string): string {
 
     if (ch === '"') {
       inString = true;
-      out += ch;
+      noComments += ch;
       i += 1;
       continue;
     }
@@ -115,31 +164,84 @@ export function stripJsoncComments(raw: string): string {
       continue;
     }
 
-    out += ch;
+    noComments += ch;
     i += 1;
   }
 
-  return out.replace(/,\s*([}\]])/g, "$1");
+  // Second string-aware pass: drop trailing commas before `}` or `]` outside strings.
+  let out = "";
+  inString = false;
+  escape = false;
+  for (let j = 0; j < noComments.length; j += 1) {
+    const ch = noComments[j];
+    if (inString) {
+      out += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let look = j + 1;
+      while (look < noComments.length && /\s/.test(noComments[look]!)) {
+        look += 1;
+      }
+      if (noComments[look] === "}" || noComments[look] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+
+  return out;
 }
 
-interface PermissionRule {
+export interface PermissionRule {
   readonly action: string;
   readonly resource: string;
   readonly effect: "allow" | "deny" | "ask";
 }
 
-const REQUIRED_PERMISSIONS: readonly PermissionRule[] = [
-  { action: "read", resource: "*", effect: "allow" },
+const RESTRICTIVENESS: Readonly<Record<PermissionRule["effect"], number>> = {
+  allow: 0,
+  ask: 1,
+  deny: 2,
+};
+
+export const HARD_DENY_PERMISSIONS: readonly PermissionRule[] = [
+  { action: "execute", resource: "*", effect: "deny" },
+  { action: "automation", resource: "*", effect: "deny" },
+  { action: "opencode_session_move", resource: "*", effect: "deny" },
+  { action: "opencode_worktree_create", resource: "*", effect: "deny" },
+  { action: "opencode_worktree_remove", resource: "*", effect: "deny" },
+  { action: "bb-bridge_update_environment_directory", resource: "*", effect: "deny" },
+];
+
+export const GUARDED_BASE_PERMISSIONS: readonly PermissionRule[] = [
+  ...HARD_DENY_PERMISSIONS,
   { action: "read", resource: ".env", effect: "deny" },
   { action: "read", resource: ".env.*", effect: "deny" },
   { action: "read", resource: "*.key", effect: "deny" },
   { action: "read", resource: "*.pem", effect: "deny" },
-  { action: "shell", resource: "*", effect: "allow" },
   { action: "shell_escalated", resource: "*", effect: "ask" },
   { action: "file_escalated", resource: "*", effect: "ask" },
-  { action: "network_escalated", resource: "*", effect: "ask" },
+  { action: "webfetch", resource: "*", effect: "ask" },
+  { action: "websearch", resource: "*", effect: "ask" },
 ];
 
+/**
+ * Merges required security settings into an existing opencode.jsonc without weakening
+ * any more-restrictive user permission rule (e.g. an existing `deny` is never downgraded).
+ */
 export function mergeOpencodeConfig(
   existingRaw: string | null,
   options: { readonly defaultModel: string },
@@ -171,6 +273,8 @@ export function mergeOpencodeConfig(
     parsed["$schema"] = "https://opencode.ai/config.json";
   }
   parsed["model"] = options.defaultModel;
+  parsed["automations"] = false;
+  parsed["formatter"] = false;
 
   const existingPermissions = Array.isArray(parsed["permissions"])
     ? (parsed["permissions"] as unknown[]).filter(
@@ -178,18 +282,25 @@ export function mergeOpencodeConfig(
           Boolean(item) &&
           typeof item === "object" &&
           typeof (item as Record<string, unknown>)["action"] === "string" &&
-          typeof (item as Record<string, unknown>)["resource"] === "string",
+          typeof (item as Record<string, unknown>)["resource"] === "string" &&
+          ((item as Record<string, unknown>)["effect"] === "allow" ||
+            (item as Record<string, unknown>)["effect"] === "ask" ||
+            (item as Record<string, unknown>)["effect"] === "deny"),
       )
     : [];
 
   const mergedPermissions: PermissionRule[] = [...existingPermissions];
-  for (const required of REQUIRED_PERMISSIONS) {
+  for (const required of GUARDED_BASE_PERMISSIONS) {
     const idx = mergedPermissions.findIndex(
       (rule) =>
         rule.action === required.action && rule.resource === required.resource,
     );
     if (idx >= 0) {
-      mergedPermissions[idx] = required;
+      const current = mergedPermissions[idx]!;
+      // Never weaken an existing stricter user rule
+      if (RESTRICTIVENESS[required.effect] >= RESTRICTIVENESS[current.effect]) {
+        mergedPermissions[idx] = required;
+      }
     } else {
       mergedPermissions.push(required);
     }
@@ -199,33 +310,106 @@ export function mergeOpencodeConfig(
   return ok(`${JSON.stringify(parsed, null, 2)}\n`);
 }
 
-const AGENTS_MARKER_START = "<!-- bb-marathon-sandbox:start -->";
-const AGENTS_MARKER_END = "<!-- bb-marathon-sandbox:end -->";
+/**
+ * Builds the `OPENCODE_CONFIG_CONTENT` JSON payload loaded in OpenCode's `above` layer
+ * (after global and project configs). Disables native automations, formatters, idle
+ * location eviction, pins the guard plugin directory, and denies `execute` across
+ * every built-in and discovered agent ID.
+ */
+export function buildOpencodeConfigContent(options: {
+  readonly guardPluginDir: string;
+  readonly agentIds: readonly string[];
+}): string {
+  const uniqueAgents = Array.from(
+    new Set([...OPENCODE_BUILTIN_AGENT_IDS, ...options.agentIds]),
+  ).filter((id) => id.trim().length > 0);
 
-const AGENTS_SANDBOX_BLOCK = `${AGENTS_MARKER_START}
-## Sandbox & Escalation Rules
-
-- Shell commands run inside an OS sandbox by default: writes are allowed only inside the current workspace directory, and network access is disabled.
-- File tools (\`write\`, \`edit\`, \`patch\`, \`read\`, \`glob\`, \`grep\`) are also confined to the workspace directory, and secret files (\`.env*\`, \`*.key\`, \`*.pem\`, \`~/.ssh\`, \`~/.aws\`) are blocked.
-- When a task genuinely requires network access, installing system tools (\`winget\`, \`brew\`, \`uv\`, \`node\`, \`git\`), or writing/reading outside the workspace, rerun \`shell\` with \`sandbox_permissions="require_escalated"\` and a concise, honest \`justification\` explaining why the user's request needs it.
-- Do not try to bypass the sandbox silently; always escalate explicitly so the automated security reviewer (or the user) can approve it.
-${AGENTS_MARKER_END}`;
-
-export function mergeAgentsMd(existingRaw: string | null): string {
-  if (!existingRaw || existingRaw.trim().length === 0) {
-    return `# Agent Guidelines\n\n${AGENTS_SANDBOX_BLOCK}\n`;
+  const agents: Record<string, { readonly permissions: readonly PermissionRule[] }> = {};
+  for (const agentId of uniqueAgents) {
+    agents[agentId] = { permissions: HARD_DENY_PERMISSIONS };
   }
-  const startIdx = existingRaw.indexOf(AGENTS_MARKER_START);
-  const endIdx = existingRaw.indexOf(AGENTS_MARKER_END);
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const before = existingRaw.slice(0, startIdx).trimEnd();
-    const after = existingRaw.slice(endIdx + AGENTS_MARKER_END.length).trimStart();
-    return [before, AGENTS_SANDBOX_BLOCK, after]
-      .filter((part) => part.length > 0)
-      .join("\n\n")
-      .concat("\n");
+
+  return JSON.stringify({
+    automations: false,
+    formatter: false,
+    experimental: {
+      location_idle_timeout: false,
+    },
+    plugins: [options.guardPluginDir],
+    permissions: GUARDED_BASE_PERMISSIONS,
+    agents,
+  });
+}
+
+export interface CustomAcpAgentEntry {
+  readonly id: string;
+  readonly displayName: string;
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly dialect?: string;
+  readonly providerUsage?: boolean;
+  readonly supportsManualCompaction?: boolean;
+  readonly [key: string]: unknown;
+}
+
+/**
+ * Replaces or inserts the `"opencode"` entry in `provider-acp`'s `customAgents` JSON array
+ * while preserving all other user custom ACP agents untouched.
+ */
+export function mergeProviderAcpCustomAgents(
+  existingJson: string | undefined,
+  paths: InstallPaths,
+): Result<string> {
+  let existing: CustomAcpAgentEntry[] = [];
+  if (existingJson && existingJson.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(existingJson);
+      if (!Array.isArray(parsed)) {
+        return err(
+          domainError(
+            "provider_acp.invalid_custom_agents",
+            "Existing provider-acp customAgents setting is not a JSON array.",
+          ),
+        );
+      }
+      existing = parsed.filter(
+        (item): item is CustomAcpAgentEntry =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof (item as Record<string, unknown>)["id"] === "string",
+      );
+    } catch (cause) {
+      return err(
+        domainError(
+          "provider_acp.parse_failed",
+          `Could not parse provider-acp customAgents: ${cause instanceof Error ? cause.message : String(cause)}`,
+        ),
+      );
+    }
   }
-  return `${existingRaw.trimEnd()}\n\n${AGENTS_SANDBOX_BLOCK}\n`;
+
+  const guardedOpencodeEntry: CustomAcpAgentEntry = {
+    id: "opencode",
+    displayName: "opencode",
+    command: paths.opencodeBin,
+    args: [
+      `--config=${paths.trustedBunfigPath}`,
+      "--no-env-file",
+      paths.launcherPath,
+    ],
+    env: {
+      BUN_BE_BUN: "1",
+      BB_SANDBOX_GUARD_CONFIG: paths.guardConfigPath,
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+    },
+    dialect: "opencode",
+    providerUsage: true,
+    supportsManualCompaction: true,
+  };
+
+  const filtered = existing.filter((entry) => entry.id !== "opencode");
+  return ok(JSON.stringify([...filtered, guardedOpencodeEntry]));
 }
 
 export function buildWelcomePrompt(options: {

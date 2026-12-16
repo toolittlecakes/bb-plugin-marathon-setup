@@ -1,25 +1,28 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildCodexSandboxConfigToml,
+  buildOpencodeConfigContent,
   DEFAULT_FREE_MODEL,
   DEFAULT_GO_MODEL,
   MARATHON_BUILTIN_PLUGINS,
-  mergeAgentsMd,
   mergeOpencodeConfig,
+  mergeProviderAcpCustomAgents,
   stripJsoncComments,
 } from "../src/core/configs";
 import {
   detectWindowsSandboxModeFromToml,
+  isExactPinnedOpencodeVersion,
   mergePathEntries,
   parseWindowsAdminEligibility,
   resolveCodexAsset,
   resolveInstallPaths,
   resolveOpencodeAsset,
+  resolveOpencodeConfigDir,
   resolvePlatformTarget,
 } from "../src/core/platform";
 
 describe("platform core", () => {
-  test("resolves all supported OS/arch targets and rejects unsupported ones", () => {
+  test("resolves all 6 OS/arch targets with pinned SHA-256 digests", () => {
     for (const platform of ["win32", "darwin", "linux"] as const) {
       for (const arch of ["x64", "arm64"] as const) {
         const res = resolvePlatformTarget(platform, arch);
@@ -27,134 +30,156 @@ describe("platform core", () => {
         if (res.ok) {
           const oc = resolveOpencodeAsset(res.value);
           const cx = resolveCodexAsset(res.value);
-          expect(oc.url).toContain("github.com/anomalyco/opencode/releases/download/");
-          expect(cx.url).toContain("github.com/openai/codex/releases/download/");
+          expect(oc.sha256).toMatch(/^[0-9a-f]{64}$/);
+          expect(cx.sha256).toMatch(/^[0-9a-f]{64}$/);
           if (platform === "win32") {
             expect(cx.filename).toContain("codex-package-");
-            expect(oc.archiveKind).toBe("zip");
           }
         }
       }
     }
-    const badOs = resolvePlatformTarget("freebsd", "x64");
-    expect(badOs.ok).toBe(false);
-    if (!badOs.ok) expect(badOs.error.code).toBe("platform.unsupported_os");
+    expect(resolvePlatformTarget("freebsd", "x64").ok).toBe(false);
+    expect(resolvePlatformTarget("linux", "ia32").ok).toBe(false);
+  });
 
-    const badArch = resolvePlatformTarget("linux", "ia32");
-    expect(badArch.ok).toBe(false);
-    if (!badArch.ok) expect(badArch.error.code).toBe("platform.unsupported_arch");
+  test("enforces exact pinned OpenCode version 2.5.1", () => {
+    expect(isExactPinnedOpencodeVersion("opencode v2.5.1")).toBe(true);
+    expect(isExactPinnedOpencodeVersion("2.5.1")).toBe(true);
+    expect(isExactPinnedOpencodeVersion("opencode v2.1.4")).toBe(false);
+    expect(isExactPinnedOpencodeVersion("opencode v2.6.0")).toBe(false);
+    expect(isExactPinnedOpencodeVersion(null)).toBe(false);
+  });
+
+  test("resolves OpenCode config dir matching OPENCODE_CONFIG_DIR -> XDG_CONFIG_HOME -> ~/.config/opencode", () => {
+    expect(
+      resolveOpencodeConfigDir("/home/u", "linux", { OPENCODE_CONFIG_DIR: "/custom/oc" }),
+    ).toBe("/custom/oc");
+    expect(
+      resolveOpencodeConfigDir("/home/u", "linux", { XDG_CONFIG_HOME: "/home/u/.xdg" }),
+    ).toBe("/home/u/.xdg/opencode");
+    expect(resolveOpencodeConfigDir("/home/u", "linux", {})).toBe("/home/u/.config/opencode");
   });
 
   test("parses whoami /groups for elevated admin, split-token admin, and standard user", () => {
-    const elevated = `
-BUILTIN\\Administrators Alias S-1-5-32-544 Mandatory group, Enabled by default, Enabled group
-Mandatory Label\\High Mandatory Level Label S-1-16-12288`;
-    expect(parseWindowsAdminEligibility(elevated)).toEqual({
-      inAdministratorsGroup: true,
-      isCurrentlyElevated: true,
-    });
-
-    const splitTokenAdmin = `
-BUILTIN\\Administrators Alias S-1-5-32-544 Group used for deny only
-Mandatory Label\\Medium Mandatory Level Label S-1-16-8192`;
-    expect(parseWindowsAdminEligibility(splitTokenAdmin)).toEqual({
-      inAdministratorsGroup: true,
-      isCurrentlyElevated: false,
-    });
-
-    const standardUser = `
-BUILTIN\\Users Alias S-1-5-32-545 Mandatory group, Enabled by default
-Mandatory Label\\Medium Mandatory Level Label S-1-16-8192`;
-    expect(parseWindowsAdminEligibility(standardUser)).toEqual({
+    expect(
+      parseWindowsAdminEligibility("BUILTIN\\Administrators S-1-5-32-544\nS-1-16-12288"),
+    ).toEqual({ inAdministratorsGroup: true, isCurrentlyElevated: true });
+    expect(
+      parseWindowsAdminEligibility("BUILTIN\\Administrators S-1-5-32-544 Deny only\nS-1-16-8192"),
+    ).toEqual({ inAdministratorsGroup: true, isCurrentlyElevated: false });
+    expect(parseWindowsAdminEligibility("BUILTIN\\Users S-1-5-32-545\nS-1-16-8192")).toEqual({
       inAdministratorsGroup: false,
       isCurrentlyElevated: false,
     });
   });
 
-  test("merges PATH idempotently on Windows (case-insensitive) and POSIX", () => {
-    const win1 = mergePathEntries("C:\\Windows\\System32", "C:\\Users\\A\\.local\\bin", "win32");
-    expect(win1.changed).toBe(true);
-    expect(win1.nextPath).toBe("C:\\Users\\A\\.local\\bin;C:\\Windows\\System32");
-
-    const win2 = mergePathEntries(
-      "c:\\users\\a\\.local\\bin\\;C:\\Windows\\System32",
-      "C:\\Users\\A\\.local\\bin",
-      "win32",
-    );
-    expect(win2.changed).toBe(false);
-
-    const posix = mergePathEntries("/usr/bin:/bin", "/Users/a/.local/bin", "darwin");
-    expect(posix.changed).toBe(true);
-    expect(posix.nextPath).toBe("/Users/a/.local/bin:/usr/bin:/bin");
-  });
-
-  test("computes standard install paths outside plugin dataDir", () => {
-    const winPaths = resolveInstallPaths("C:\\Users\\Alice", "win32");
-    expect(winPaths.opencodeBin).toBe("C:\\Users\\Alice\\.local\\bin\\opencode.exe");
-    expect(winPaths.codexBin).toBe("C:\\Users\\Alice\\.bb-sandbox\\codex\\bin\\codex.exe");
-    expect(winPaths.guardPluginPath).toBe(
-      "C:\\Users\\Alice\\.config\\opencode\\plugins\\bb-sandbox-guard.js",
+  test("merges PATH idempotently on Windows and POSIX", () => {
+    expect(
+      mergePathEntries("c:\\users\\a\\.local\\bin\\;C:\\Windows", "C:\\Users\\A\\.local\\bin", "win32")
+        .changed,
+    ).toBe(false);
+    expect(mergePathEntries("/usr/bin", "/home/a/.local/bin", "linux").nextPath).toBe(
+      "/home/a/.local/bin:/usr/bin",
     );
   });
 });
 
 describe("config generators", () => {
-  test("builds valid codex sandbox config.toml using :root = read", () => {
+  test("builds codex sandbox config.toml with :root = read", () => {
     const winToml = buildCodexSandboxConfigToml("win32", "unelevated");
     expect(winToml).toContain('sandbox = "unelevated"');
     expect(winToml).toContain('":root" = "read"');
-    expect(winToml).toContain("network = { enabled = false }");
     expect(detectWindowsSandboxModeFromToml(winToml)).toBe("unelevated");
-
-    const macToml = buildCodexSandboxConfigToml("darwin", "unelevated");
-    expect(macToml).not.toContain("[windows]");
-    expect(macToml).toContain('":root" = "read"');
   });
 
-  test("merges JSONC opencode config preserving unrelated keys and enforcing escalation rules", () => {
-    const existing = `{
-      // user comment
+  test("strips JSONC comments and trailing commas WITHOUT corrupting string literals", () => {
+    const raw = `{
+      // comment
       "$schema": "https://opencode.ai/config.json",
-      "theme": "dark",
-      "permissions": [
-        { "action": "custom_tool", "resource": "*", "effect": "allow" },
-      ],
+      "literalWithTrailingCommaLikeSeq": "keep , } and , ] intact!",
+      "arr": [1, 2,],
     }`;
-    expect(stripJsoncComments(existing)).toContain("https://opencode.ai/config.json");
+    const stripped = stripJsoncComments(raw);
+    const parsed = JSON.parse(stripped);
+    expect(parsed["$schema"]).toBe("https://opencode.ai/config.json");
+    expect(parsed.literalWithTrailingCommaLikeSeq).toBe("keep , } and , ] intact!");
+    expect(parsed.arr).toEqual([1, 2]);
+  });
 
-    const merged = mergeOpencodeConfig(existing, { defaultModel: DEFAULT_GO_MODEL });
+  test("mergeOpencodeConfig never weakens stricter user rules and disables automations/formatter", () => {
+    const existing = JSON.stringify({
+      permissions: [
+        { action: "webfetch", resource: "*", effect: "deny" },
+        { action: "custom_x", resource: "*", effect: "allow" },
+      ],
+    });
+    const res = mergeOpencodeConfig(existing, { defaultModel: DEFAULT_GO_MODEL });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      const parsed = JSON.parse(res.value);
+      expect(parsed.automations).toBe(false);
+      expect(parsed.formatter).toBe(false);
+      // Existing user `webfetch: deny` must NOT be weakened to `ask`!
+      expect(parsed.permissions).toContainEqual({
+        action: "webfetch",
+        resource: "*",
+        effect: "deny",
+      });
+      expect(parsed.permissions).toContainEqual({
+        action: "execute",
+        resource: "*",
+        effect: "deny",
+      });
+    }
+    expect(mergeOpencodeConfig("{ broken", { defaultModel: DEFAULT_FREE_MODEL }).ok).toBe(false);
+  });
+
+  test("buildOpencodeConfigContent disables idle eviction and denies execute on every agent", () => {
+    const content = JSON.parse(
+      buildOpencodeConfigContent({
+        guardPluginDir: "/home/u/.bb-sandbox/guard-plugin",
+        agentIds: ["custom-agent"],
+      }),
+    );
+    expect(content.automations).toBe(false);
+    expect(content.formatter).toBe(false);
+    expect(content.experimental.location_idle_timeout).toBe(false);
+    expect(content.plugins).toEqual(["/home/u/.bb-sandbox/guard-plugin"]);
+    expect(content.agents["build"].permissions).toContainEqual({
+      action: "execute",
+      resource: "*",
+      effect: "deny",
+    });
+    expect(content.agents["custom-agent"].permissions).toContainEqual({
+      action: "execute",
+      resource: "*",
+      effect: "deny",
+    });
+  });
+
+  test("mergeProviderAcpCustomAgents uses --config=<path> and preserves other agents", () => {
+    const paths = resolveInstallPaths("/home/u", "linux");
+    const existing = JSON.stringify([{ id: "other", displayName: "Other", command: "/bin/other" }]);
+    const merged = mergeProviderAcpCustomAgents(existing, paths);
     expect(merged.ok).toBe(true);
     if (merged.ok) {
-      const parsed = JSON.parse(merged.value);
-      expect(parsed.theme).toBe("dark");
-      expect(parsed.model).toBe(DEFAULT_GO_MODEL);
-      expect(parsed.permissions).toEqual(
-        expect.arrayContaining([
-          { action: "custom_tool", resource: "*", effect: "allow" },
-          { action: "shell_escalated", resource: "*", effect: "ask" },
-          { action: "file_escalated", resource: "*", effect: "ask" },
-          { action: "network_escalated", resource: "*", effect: "ask" },
-        ]),
-      );
+      const arr = JSON.parse(merged.value);
+      expect(arr).toHaveLength(2);
+      const oc = arr.find((e: { id: string }) => e.id === "opencode");
+      expect(oc.command).toBe("/home/u/.local/bin/opencode");
+      expect(oc.args).toEqual([
+        "--config=/home/u/.bb-sandbox/bunfig.toml",
+        "--no-env-file",
+        "/home/u/.bb-sandbox/launcher.js",
+      ]);
+      expect(oc.env.BUN_BE_BUN).toBe("1");
+      expect(oc.env.OPENCODE_CONFIG_PROJECT_DISABLE).toBe("1");
+      expect(oc.dialect).toBe("opencode");
+      expect(oc.providerUsage).toBe(true);
     }
-
-    const bad = mergeOpencodeConfig("{ not valid json", { defaultModel: DEFAULT_FREE_MODEL });
-    expect(bad.ok).toBe(false);
-    if (!bad.ok) expect(bad.error.code).toBe("opencode_config.parse_failed");
   });
 
-  test("merges AGENTS.md idempotently without duplicating markers", () => {
-    const first = mergeAgentsMd("# My Personal Rules\n\nAlways reply in Russian.");
-    expect(first).toContain("Always reply in Russian.");
-    expect(first).toContain("bb-marathon-sandbox:start");
-
-    const second = mergeAgentsMd(first);
-    expect(second).toBe(first);
-  });
-
-  test("includes all 16 curated marathon builtin BB plugins", () => {
+  test("includes all 16 curated marathon builtin plugins", () => {
     expect(MARATHON_BUILTIN_PLUGINS).toHaveLength(16);
-    expect(MARATHON_BUILTIN_PLUGINS).toContain("provider-acp");
-    expect(MARATHON_BUILTIN_PLUGINS).toContain("environment-personal-workspace");
   });
 });

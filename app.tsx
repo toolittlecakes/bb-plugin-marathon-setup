@@ -122,7 +122,7 @@ function MarathonSetupPage() {
       if (!res.ok) {
         setActionError(res.message);
       } else {
-        setElevateNote("Усиленный Windows Firewall (elevated) включён и проверен.");
+        setElevateNote(res.detail);
         refetch();
       }
     } catch (cause) {
@@ -179,6 +179,12 @@ function MarathonSetupPage() {
         {elevateNote && (
           <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300">
             {elevateNote}
+          </div>
+        )}
+
+        {status?.remoteHostWarning && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-700 dark:text-amber-300">
+            {status.remoteHostWarning}
           </div>
         )}
 
@@ -314,8 +320,8 @@ function MarathonSetupPage() {
           {status && (
             <div className="divide-y divide-border/70 border-t border-border/70 pt-1">
               <StatusRow
-                ok={status.opencode.installed}
-                label="OpenCode CLI"
+                ok={status.opencode.exactVersionMatch}
+                label="OpenCode CLI (v2.5.1)"
                 detail={status.opencode.version ?? "не установлен"}
               />
               <StatusRow
@@ -330,9 +336,17 @@ function MarathonSetupPage() {
                 }
               />
               <StatusRow
-                ok={status.guardPlugin.installed}
-                label="Guard + авто-ревьювер (Approve for me)"
-                detail={status.guardPlugin.installed ? "подключён" : "не настроен"}
+                ok={
+                  status.guardPlugin.installed &&
+                  status.guardPlugin.integrityOk &&
+                  status.guardPlugin.launcherConfigured
+                }
+                label="Guard + fail-closed launcher + авто-ревьювер"
+                detail={
+                  status.guardPlugin.integrityOk && status.guardPlugin.launcherConfigured
+                    ? "проверен (SHA-256)"
+                    : "не настроен"
+                }
               />
               <StatusRow
                 ok={status.bb.marathonPluginsEnabled === status.bb.marathonPluginsTotal}
