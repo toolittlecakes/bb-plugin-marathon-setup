@@ -15,6 +15,8 @@ import {
   DEFAULT_GO_MODEL,
   FREE_MODEL_REF,
   GO_MODEL_REF,
+  LANGUAGE_PLUGIN_ID,
+  LANGUAGE_VERSION,
   MARATHON_BUILTIN_PLUGINS,
   mergeOpencodeConfig,
   mergeProviderAcpCustomAgents,
@@ -26,8 +28,9 @@ import {
   resolveCodexAsset,
   resolveInstallPaths,
   resolveOpencodeAsset,
+  resolvePortableGitAsset,
   resolvePlatformTarget,
-  type DownloadAsset,
+  type VerifiedDownload,
   type InstallPaths,
   type SupportedPlatform,
   type WindowsSandboxMode,
@@ -69,7 +72,7 @@ export function computeFileSha256(filePath: string): string {
 }
 
 async function downloadAndVerifyAsset(
-  asset: DownloadAsset,
+  asset: VerifiedDownload,
   destPath: string,
 ): Promise<Result<void>> {
   const controller = new AbortController();
@@ -185,32 +188,122 @@ async function ensureLocalBinInPath(
   localBinDir: string,
   platform: SupportedPlatform,
 ): Promise<void> {
+  if (platform === "win32") {
+    const escapedDir = localBinDir.replace(/'/g, "''");
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      `$dir = '${escapedDir}'`,
+      `$cur = [Environment]::GetEnvironmentVariable('Path', 'User')`,
+      `if (-not $cur) { $cur = '' }`,
+      `function HasEntry($value) { ($value -split ';' | ForEach-Object { $_.Trim().TrimEnd('\\') }) -contains $dir.TrimEnd('\\') }`,
+      `if (-not (HasEntry $cur)) { [Environment]::SetEnvironmentVariable('Path', ($dir + ';' + $cur).TrimEnd(';'), 'User') }`,
+      `$saved = [Environment]::GetEnvironmentVariable('Path', 'User')`,
+      `if (-not (HasEntry $saved)) { throw 'Windows did not persist the PATH entry.' }`,
+    ].join("; ");
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    const result = await execCommand(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      { timeoutMs: 120_000 },
+    );
+    if (result.code !== 0 || result.timedOut) {
+      const reason = result.timedOut ? "PowerShell не ответил за 2 минуты" : result.spawnError ?? (result.stderr.trim() || `код ${result.code}`);
+      throw new Error(`Не удалось подтвердить изменение PATH пользователя Windows. ${reason}`);
+    }
+  }
+
+  // On retry, Git must not appear available solely because of a failed PATH update.
   const currentProcessPath = process.env["PATH"] ?? process.env["Path"] ?? "";
   const procMerged = mergePathEntries(currentProcessPath, localBinDir, platform);
   if (procMerged.changed) {
     process.env["PATH"] = procMerged.nextPath;
-    if (platform === "win32") {
-      process.env["Path"] = procMerged.nextPath;
-    }
+    if (platform === "win32") process.env["Path"] = procMerged.nextPath;
+  }
+}
+
+async function ensureWindowsGit(
+  paths: InstallPaths,
+  arch: "x64" | "arm64",
+  report: ProgressReporter,
+): Promise<Result<void>> {
+  const existing = await execCommand("git.exe", ["--version"], { timeoutMs: 10_000 });
+  if (existing.code === 0 && existing.stdout.startsWith("git version ")) return ok(undefined);
+  if (!existing.spawnError?.includes("ENOENT")) {
+    return err(domainError("git.invalid", "Установленный Git не отвечает. Проверьте команду git --version."));
   }
 
-  if (platform === "win32") {
-    const escapedDir = localBinDir.replace(/'/g, "''");
-    const psScript = [
-      `$dir = '${escapedDir}'`,
-      `$cur = [Environment]::GetEnvironmentVariable('Path', 'User')`,
-      `if (-not $cur) { $cur = '' }`,
-      `$parts = $cur -split ';' | Where-Object { $_ -and $_.Trim() -ne '' }`,
-      `$exists = $parts | Where-Object { $_.Trim().TrimEnd('\\') -ieq $dir.TrimEnd('\\') }`,
-      `if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', ($dir + ';' + $cur).TrimEnd(';'), 'User') }`,
-    ].join("; ");
-    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
-    await execCommand(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      { timeoutMs: 15_000 },
-    );
+  const asset = resolvePortableGitAsset(arch);
+  const parent = path.join(paths.homeDir, ".local", "share", "marathon-setup");
+  const dest = path.join(parent, asset.filename.replace(/\.7z\.exe$/, ""));
+  const cmd = path.join(dest, "cmd");
+  if (!fs.existsSync(dest)) {
+    report({ step: "git", message: "Скачиваю и проверяю Git для Windows…", percent: 6 });
+    fs.mkdirSync(parent, { recursive: true });
+    const stage = fs.mkdtempSync(path.join(parent, ".git-"));
+    try {
+      const exe = path.join(stage, asset.filename);
+      const downloaded = await downloadAndVerifyAsset(asset, exe);
+      if (!downloaded.ok) return downloaded;
+      report({ step: "git", message: "Устанавливаю Git для текущего пользователя…", percent: 8 });
+      const unpacked = path.join(stage, "unpacked");
+      const result = await execCommand(exe, ["-y", `-o${unpacked}`], { timeoutMs: 600_000 });
+      if (result.code !== 0 || !fs.existsSync(path.join(unpacked, "cmd", "git.exe"))) {
+        const reason = result.timedOut ? "Истекли 10 минут ожидания." : result.spawnError ?? result.stderr.trim();
+        return err(domainError("git.extract_failed", `Не удалось распаковать Git для Windows. ${reason}`));
+      }
+      fs.renameSync(unpacked, dest);
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true });
+    }
   }
+  await ensureLocalBinInPath(cmd, "win32");
+  const check = await execCommand("git.exe", ["--version"], { timeoutMs: 10_000 });
+  if (check.code !== 0 || !check.stdout.startsWith("git version ")) {
+    return err(domainError("git.unavailable", "После установки Git недоступен в PATH. Проверьте настройки Windows."));
+  }
+  return ok(undefined);
+}
+
+export async function ensureLanguagePlugin(bb: BbPluginApi, homeDir: string): Promise<Result<void>> {
+  const { plugins } = await bb.sdk.plugins.list();
+  const current = plugins.find((p) => p.id === LANGUAGE_PLUGIN_ID);
+  const parent = path.join(homeDir, ".local", "share", "marathon-setup");
+  const target = path.join(parent, `interface-language-${LANGUAGE_VERSION}`);
+  const source = `path:${target}`;
+  if (current && current.source !== source && !current.source.startsWith("git:https://github.com/arzner/bb-plugin-i18n.git@")) {
+    return err(domainError("i18n.conflict", "Идентификатор i18n занят другим плагином. Проверьте его в разделе Plugins."));
+  }
+
+  if (!current) {
+    const wizard = plugins.find((p) => p.id === bb.pluginId);
+    if (!wizard) return err(domainError("i18n.source", "BB не нашёл папку Marathon Setup."));
+    const bundled = path.join(wizard.rootDir, "vendor", "interface-language");
+    // The registered plugin must outlive both this wizard and its npm cache.
+    if (!fs.existsSync(target)) {
+      fs.mkdirSync(parent, { recursive: true });
+      const stage = fs.mkdtempSync(path.join(parent, ".language-"));
+      try {
+        fs.cpSync(bundled, stage, { recursive: true });
+        fs.renameSync(stage, target);
+      } finally {
+        fs.rmSync(stage, { force: true, recursive: true });
+      }
+    }
+    for (const file of ["package.json", "app.js", "server.js"]) {
+      if (computeFileSha256(path.join(target, file)) !== computeFileSha256(path.join(bundled, file))) {
+        return err(domainError("i18n.integrity", "Файлы Interface Language отличаются от поставки мастера. Проверьте папку " + target));
+      }
+    }
+  }
+  let plugin = current ?? await bb.sdk.plugins.install({ source });
+  if (plugin.id !== LANGUAGE_PLUGIN_ID) {
+    return err(domainError("i18n.unexpected", "BB установил плагин с неожиданным идентификатором."));
+  }
+  if (!plugin.enabled) plugin = await bb.sdk.plugins.enable({ pluginId: LANGUAGE_PLUGIN_ID });
+  if (!plugin.enabled || plugin.status !== "running" || !plugin.app.bundle?.compatible) {
+    return err(domainError("i18n.unavailable", `Не удалось включить Interface Language. ${plugin.statusDetail ?? plugin.status}`));
+  }
+  return ok(undefined);
 }
 
 async function installOpencodeBinary(
@@ -443,6 +536,15 @@ export async function runFullSetup(
   if (!targetRes.ok) return targetRes;
   const { platform, arch } = targetRes.value;
   const paths = resolveInstallPaths(os.homedir(), platform, process.env);
+
+  if (platform === "win32") {
+    const git = await ensureWindowsGit(paths, arch, report);
+    if (!git.ok) return git;
+  }
+
+  report({ step: "language", message: "Подключаю русский интерфейс BB (Interface Language)…", percent: 10 });
+  const language = await ensureLanguagePlugin(bb, paths.homeDir);
+  if (!language.ok) return language;
 
   // 1. Install pinned OpenCode v2.5.1 + PATH
   const ocRes = await installOpencodeBinary(

@@ -14,11 +14,25 @@ export interface PlatformTarget {
   readonly arch: SupportedArch;
 }
 
-export interface DownloadAsset {
+export interface VerifiedDownload {
   readonly url: string;
   readonly filename: string;
-  readonly archiveKind: "zip" | "tar.gz";
   readonly sha256: string;
+}
+
+export interface DownloadAsset extends VerifiedDownload {
+  readonly archiveKind: "zip" | "tar.gz";
+}
+
+export function resolvePortableGitAsset(arch: SupportedArch): VerifiedDownload {
+  const filename = `PortableGit-2.56.1.2-${arch === "x64" ? "64-bit" : "arm64"}.7z.exe`;
+  return {
+    filename,
+    url: `https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/${filename}`,
+    sha256: arch === "x64"
+      ? "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"
+      : "6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e",
+  };
 }
 
 export interface InstallPaths {

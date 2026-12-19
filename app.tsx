@@ -12,6 +12,7 @@ import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { LANGUAGE_PREFERENCE } from "./src/core/configs";
 
 function useSetupState() {
   const rpc = useRpc<typeof rpcContract>();
@@ -88,8 +89,8 @@ function SetupBadge() {
 function MarathonSetupPage() {
   const { rpc, status, loadError, refetch } = useSetupState();
   const navigate = useBbNavigate();
-  const pluginId = experimental_usePluginId();
 
+  const pluginId = experimental_usePluginId();
   const [apiKey, setApiKey] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [elevating, setElevating] = useState(false);
@@ -104,11 +105,15 @@ function MarathonSetupPage() {
     setElevateNote(null);
     try {
       const trimmedKey = apiKey.trim();
-      await rpc.call("setup_run", {
+      const reload = status?.bb.languagePluginRunning && localStorage.getItem(LANGUAGE_PREFERENCE) !== "ru";
+      localStorage.setItem(LANGUAGE_PREFERENCE, "ru");
+      const { job } = await rpc.call("setup_run", {
         ...(trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
         forceReinstall,
       });
       setApiKey("");
+      if (reload) window.location.reload();
+      if (job.status !== "running") refetch();
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : String(cause));
     }
@@ -162,9 +167,8 @@ function MarathonSetupPage() {
             Быстрая настройка марафона
           </h1>
           <p className="text-sm text-muted-foreground">
-            Установим OpenCode, нативную OS-песочницу с авто-ревьювером и включим
-            нужные плагины BB. После настройки этот плагин-установщик можно удалить —
-            все инструменты и конфиги останутся на месте.
+            Начните бесплатно с DeepSeek. Мастер подключит OpenCode, настроит защиту
+            файлов и сделает OpenCode основным агентом в BB.
           </p>
         </div>
 
@@ -203,12 +207,10 @@ function MarathonSetupPage() {
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-0.5">
               <h2 className="text-sm font-semibold text-foreground">
-                1. Ключ OpenCode Go
+                1. Ключ OpenCode Go (необязательно)
               </h2>
               <p className="text-xs text-muted-foreground">
-                Нужен для стабильной работы моделей DeepSeek V4.1 Flash и безлимитного
-                прохождения марафона. Можно оставить пустым, чтобы сначала попробовать
-                бесплатную модель.
+                Для бесплатного старта оставьте поле пустым и переходите к шагу 2.
               </p>
             </div>
             {status?.bb.hasOpencodeApiKey && (
@@ -218,7 +220,8 @@ function MarathonSetupPage() {
             )}
           </div>
 
-          <div className="space-y-2 rounded-md bg-muted/50 p-3 text-xs text-muted-foreground">
+          <details className="space-y-2 text-xs text-muted-foreground">
+            <summary className="cursor-pointer">Как подключить платный OpenCode Go</summary>
             <p>
               1) Откройте{" "}
               <button
@@ -237,7 +240,7 @@ function MarathonSetupPage() {
               </span>{" "}
               (требуется для DeepSeek V4.1 Flash).
             </p>
-          </div>
+          </details>
 
           <Input
             type="password"
@@ -261,8 +264,10 @@ function MarathonSetupPage() {
                 2. Установка и настройка системы
               </h2>
               <p className="text-xs text-muted-foreground">
-                Скачает OpenCode и OS-песочницу Codex (~250 МБ), настроит
-                авто-ревьювер и включит {status?.bb.marathonPluginsTotal ?? 16} плагинов BB.
+                {isWindows && "Если Git отсутствует, установим его для вашей учётной записи Windows. "}
+                Включим русский язык в этом окне через сторонний плагин Interface Language
+                от arzner. У него есть доступ к интерфейсу и данным BB. Также установим
+                OpenCode, песочницу Codex и включим плагины марафона.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -318,8 +323,20 @@ function MarathonSetupPage() {
             </div>
           )}
 
-          {status && (
+          {status && !isRunning && (
             <div className="divide-y divide-border/70 border-t border-border/70 pt-1">
+              {isWindows && (
+                <StatusRow
+                  ok={!!status.gitVersion}
+                  label="Git для Windows"
+                  detail={status.gitVersion ?? "не установлен"}
+                />
+              )}
+              <StatusRow
+                ok={status.bb.languagePluginRunning}
+                label="Interface Language"
+                detail={status.bb.languagePluginRunning ? "включён" : "не подключён"}
+              />
               <StatusRow
                 ok={status.opencode.exactVersionMatch}
                 label="OpenCode CLI (v2.5.1)"
@@ -342,7 +359,7 @@ function MarathonSetupPage() {
                   status.guardPlugin.integrityOk &&
                   status.guardPlugin.launcherConfigured
                 }
-                label="Guard + fail-closed launcher + авто-ревьювер"
+                label="Проверка команд и защита файлов"
                 detail={
                   status.guardPlugin.integrityOk && status.guardPlugin.launcherConfigured
                     ? "проверен (SHA-256)"
@@ -366,7 +383,7 @@ function MarathonSetupPage() {
         </Card>
 
         {/* Windows-only optional elevated firewall card */}
-        {isWindows && status && (
+        {isWindows && status?.readyForChat && (
           <Card className="space-y-3 p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="space-y-1">
@@ -381,11 +398,8 @@ function MarathonSetupPage() {
                   )}
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Базовый режим (<code className="font-mono">unelevated</code>) уже
-                  работает без UAC и блокирует любую запись вне папки проекта + HTTPS.
-                  Усиленный режим (<code className="font-mono">elevated</code>) один раз
-                  запросит права администратора (UAC, ~35 сек) и добавит жёсткий
-                  Windows Firewall даже на незашифрованный HTTP.
+                  Для первого чата этот шаг можно пропустить. Усиленный режим ограничит
+                  сетевые подключения из песочницы и запросит права администратора Windows.
                 </p>
               </div>
               {status.codexSandbox.windowsMode !== "elevated" && (

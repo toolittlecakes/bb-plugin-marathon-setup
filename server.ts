@@ -43,6 +43,7 @@ const setupStatusSchema = z.object({
   platform: z.string(),
   arch: z.string(),
   remoteHostWarning: z.string().nullable(),
+  gitVersion: z.string().nullable(),
   opencode: z.object({
     installed: z.boolean(),
     exactVersionMatch: z.boolean(),
@@ -65,6 +66,7 @@ const setupStatusSchema = z.object({
     path: z.string().nullable(),
   }),
   bb: z.object({
+    languagePluginRunning: z.boolean(),
     hasOpencodeApiKey: z.boolean(),
     hasProjectConfigDisable: z.boolean(),
     acpOpencodeAvailable: z.boolean(),
@@ -130,6 +132,7 @@ function toPayload(
 ): SetupStatusPayload {
   return {
     ...snapshot,
+    readyForChat: snapshot.readyForChat && job.status !== "running" && job.status !== "failed",
     bb: {
       ...snapshot.bb,
       missingPluginIds: [...snapshot.bb.missingPluginIds],
@@ -213,7 +216,7 @@ export default async function plugin(bb: BbPluginApi) {
               status: "succeeded",
               jobId,
               step: "done",
-              message: "Готово! OpenCode, OS-песочница и guard-лаунчер проверены.",
+              message: "Готово! Прокрутите до шага 3 и откройте первый чат.",
               percent: 100,
               errorCode: null,
               errorMessage: null,
@@ -235,7 +238,9 @@ export default async function plugin(bb: BbPluginApi) {
           publishJob();
         })
         .catch((cause) => {
-          const message = cause instanceof Error ? cause.message : String(cause);
+          const detail = cause instanceof Error ? cause.message : String(cause);
+          const reason = cause instanceof Error && cause.cause instanceof Error ? " (" + cause.cause.message + ")" : "";
+          const message = job.message + " " + detail + reason;
           bb.log.error(`setup_run unexpected error: ${message}`);
           if (job.jobId !== jobId) return;
           job = {
@@ -268,6 +273,9 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     async setup_start_welcome_chat() {
+      if (job.status === "running" || job.status === "failed") {
+        return { ok: false as const, code: "welcome_chat.setup_incomplete", message: "Сначала завершите установку." };
+      }
       const res = await startWelcomeThreadInPersonal(bb);
       if (!res.ok) {
         return {
@@ -295,7 +303,7 @@ export default async function plugin(bb: BbPluginApi) {
             },
           },
           async run(input) {
-            const snapshot = await probeSetupStatus(bb);
+            const snapshot = toPayload(await probeSetupStatus(bb), job);
             if (input.options.json) {
               return {
                 exitCode: 0,
@@ -305,6 +313,8 @@ export default async function plugin(bb: BbPluginApi) {
             const stdout =
               [
                 `Platform: ${snapshot.platform} (${snapshot.arch})`,
+                ...(snapshot.platform === "win32" ? [`Git: ${snapshot.gitVersion ?? "not installed"}`] : []),
+                `Interface Language: ${snapshot.bb.languagePluginRunning ? "running" : "inactive"}`,
                 `OpenCode: ${snapshot.opencode.exactVersionMatch ? snapshot.opencode.version ?? "2.5.1" : snapshot.opencode.version ?? "not installed"}`,
                 `Codex sandbox: ${snapshot.codexSandbox.installed ? snapshot.codexSandbox.version ?? "installed" : "not installed"}${snapshot.codexSandbox.windowsMode ? ` [windows:${snapshot.codexSandbox.windowsMode}]` : ""}`,
                 `Guard & launcher: ${snapshot.guardPlugin.integrityOk && snapshot.guardPlugin.launcherConfigured ? "verified" : "incomplete"}`,

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { MARATHON_BUILTIN_PLUGINS, type GuardConfigFile } from "../core/configs";
+import { LANGUAGE_PLUGIN_ID, MARATHON_BUILTIN_PLUGINS, type GuardConfigFile } from "../core/configs";
 import {
   detectWindowsSandboxModeFromToml,
   isExactPinnedOpencodeVersion,
@@ -21,6 +21,7 @@ export interface SetupStatusSnapshot {
   readonly platform: SupportedPlatform | string;
   readonly arch: SupportedArch | string;
   readonly remoteHostWarning: string | null;
+  readonly gitVersion: string | null;
   readonly opencode: {
     readonly installed: boolean;
     readonly exactVersionMatch: boolean;
@@ -43,6 +44,7 @@ export interface SetupStatusSnapshot {
     readonly path: string | null;
   };
   readonly bb: {
+    readonly languagePluginRunning: boolean;
     readonly hasOpencodeApiKey: boolean;
     readonly hasProjectConfigDisable: boolean;
     readonly acpOpencodeAvailable: boolean;
@@ -137,6 +139,7 @@ export async function probeSetupStatus(
       platform: process.platform,
       arch: process.arch,
       remoteHostWarning: null,
+      gitVersion: null,
       opencode: { installed: false, exactVersionMatch: false, version: null, binaryPath: null },
       codexSandbox: {
         installed: false,
@@ -149,6 +152,7 @@ export async function probeSetupStatus(
       },
       guardPlugin: { installed: false, integrityOk: false, launcherConfigured: false, path: null },
       bb: {
+        languagePluginRunning: false,
         hasOpencodeApiKey: false,
         hasProjectConfigDisable: false,
         acpOpencodeAvailable: false,
@@ -164,6 +168,7 @@ export async function probeSetupStatus(
 
   const target = targetResult.value;
   const paths = resolveInstallPaths(os.homedir(), target.platform, process.env);
+  const gitVersion = target.platform === "win32" ? (await probeBinaryVersion("git.exe")).version : null;
 
   let opencodePath: string | null = null;
   let opencodeVersion: string | null = null;
@@ -268,10 +273,14 @@ export async function probeSetupStatus(
   }
 
   const missingPluginIds: string[] = [];
+  let languagePluginRunning = false;
   let marathonPluginsEnabled = 0;
   let marathonPluginsTotal: number = MARATHON_BUILTIN_PLUGINS.length;
   try {
     const pluginList = await bb.sdk.plugins.list();
+    languagePluginRunning = pluginList.plugins.some((entry) =>
+      entry.id === LANGUAGE_PLUGIN_ID && entry.enabled && entry.status === "running" && entry.app.bundle?.compatible,
+    );
     const enabledById = new Map(
       pluginList.plugins.map((entry) => [entry.id, entry.enabled]),
     );
@@ -290,6 +299,8 @@ export async function probeSetupStatus(
   }
 
   const readyForChat =
+    (target.platform !== "win32" || gitVersion !== null) &&
+    languagePluginRunning &&
     exactVersionMatch &&
     codexPath !== null &&
     codexToml !== null &&
@@ -307,6 +318,7 @@ export async function probeSetupStatus(
     platform: target.platform,
     arch: target.arch,
     remoteHostWarning,
+    gitVersion,
     opencode: {
       installed: opencodePath !== null,
       exactVersionMatch,
@@ -329,6 +341,7 @@ export async function probeSetupStatus(
       path: guardInstalled ? paths.guardPluginEntryPath : null,
     },
     bb: {
+      languagePluginRunning,
       hasOpencodeApiKey,
       hasProjectConfigDisable,
       acpOpencodeAvailable,

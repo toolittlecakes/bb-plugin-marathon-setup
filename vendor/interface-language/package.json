@@ -1,0 +1,28 @@
+{
+  "name": "bb-plugin-i18n",
+  "version": "0.12.38",
+  "description": "Offline translation of the bb interface into Russian, German, Simplified Chinese, Japanese, Ukrainian, Spanish, Brazilian Portuguese, Korean and Traditional Chinese with curated dictionaries. Messages, code and input fields stay untouched.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Alexander Arzner",
+  "contributors": [
+    "nick8cyber (original bb-plugin-ru)"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arzner/bb-plugin-i18n.git"
+  },
+  "engines": {
+    "bb": ">=0.39",
+    "bbPluginSdk": ">=0.4.8"
+  },
+  "bb": {
+    "name": "Interface Language",
+    "description": "Use bb in Russian, German, Simplified Chinese, Japanese, Ukrainian, Spanish, Brazilian Portuguese, Korean or Traditional Chinese: menus, settings, dialogs and built-in plugins. Offline dictionaries; messages, code and what you type stay untouched.",
+    "branding": {
+      "icon": "Globe"
+    },
+    "server": "./server.js",
+    "app": "./app.js"
+  }
+}

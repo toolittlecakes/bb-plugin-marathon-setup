@@ -18,10 +18,24 @@ import {
   resolveInstallPaths,
   resolveOpencodeAsset,
   resolveOpencodeConfigDir,
+  resolvePortableGitAsset,
   resolvePlatformTarget,
 } from "../src/core/platform";
 
 describe("platform core", () => {
+  test("pins official PortableGit downloads for both Windows architectures", () => {
+    const x64 = resolvePortableGitAsset("x64");
+    const arm = resolvePortableGitAsset("arm64");
+    expect(x64.filename).toEndWith("-64-bit.7z.exe");
+    expect(arm.filename).toEndWith("-arm64.7z.exe");
+    expect(x64.sha256).not.toBe(arm.sha256);
+    for (const asset of [x64, arm]) {
+      expect(asset.url).toStartWith("https://github.com/git-for-windows/git/releases/download/");
+      expect(asset.url).toEndWith("/" + asset.filename);
+      expect(asset.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+
   test("resolves all 6 OS/arch targets with pinned SHA-256 digests", () => {
     for (const platform of ["win32", "darwin", "linux"] as const) {
       for (const arch of ["x64", "arm64"] as const) {

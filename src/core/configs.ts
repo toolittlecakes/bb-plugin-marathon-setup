@@ -33,6 +33,10 @@ export const OPENCODE_BUILTIN_AGENT_IDS = [
   "summary",
 ] as const;
 
+export const LANGUAGE_PLUGIN_ID = "i18n";
+export const LANGUAGE_VERSION = "0.12.38";
+export const LANGUAGE_PREFERENCE = "bb-plugin-i18n:language";
+
 export const MARATHON_BUILTIN_PLUGINS = [
   "provider-acp",
   "environment-personal-workspace",

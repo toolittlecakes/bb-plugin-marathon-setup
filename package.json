@@ -1,8 +1,8 @@
 {
   "name": "bb-plugin-marathon-setup",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
-  "description": "One-click AI Marathon setup for BB: installs OpenCode, native OS sandbox (Codex Sandbox), auto-mode reviewer, and recommended BB plugins. Safe to uninstall afterwards.",
+  "description": "Set up BB in Russian with OpenCode, DeepSeek and a native OS sandbox. Installs Git for Windows if missing.",
   "keywords": [
     "bb-plugin",
     "opencode",
@@ -18,7 +18,9 @@
     "url": "https://github.com/toolittlecakes/bb-plugin-marathon-setup.git"
   },
   "files": [
-    "dist",
+    "dist/*.js",
+    "dist/*.css",
+    "dist/*.json",
     "server.ts",
     "app.tsx",
     "src",
@@ -26,12 +28,15 @@
     "lib",
     "tsconfig.json",
     "skills",
+    "screenshots",
+    "vendor",
     "icon.svg",
     "PLUGIN_OVERVIEW.md",
     "package.json",
     "README.md"
   ],
   "scripts": {
+    "build:language": "bun run scripts/build-language.ts",
     "build:runtime": "bun run scripts/build-runtime.ts",
     "typecheck": "tsc --noEmit",
     "build": "bun run scripts/build-runtime.ts && bb plugin build",
@@ -39,7 +44,7 @@
   },
   "bb": {
     "name": "Marathon Setup",
-    "description": "Install OpenCode, native OS sandbox, auto-mode reviewer, and Marathon BB plugins in one click. Safe to uninstall once finished.",
+    "description": "Настройте BB на русском, OpenCode и DeepSeek для марафона. Мастер установит Git на Windows, если его нет, и проверит защиту файлов.",
     "branding": {
       "icon": "./icon.svg"
     },
@@ -50,7 +55,11 @@
     ]
   },
   "bbMarketplace": {
-    "category": "agents-and-providers"
+    "category": "agents-and-providers",
+    "screenshots": [
+      "./screenshots/setup.png",
+      "./screenshots/ready.png"
+    ]
   },
   "dependencies": {
     "zod": "^4.6.5"
@@ -67,9 +76,9 @@
     "typescript": "^5.7.0",
     "@pierre/diffs": "~1.7.2",
     "@radix-ui/react-alert-dialog": "^1.2.2",
-    "@radix-ui/react-context-menu": "^1.2.2",
+    "@radix-ui/react-context-menu": "^2.4.2",
     "@radix-ui/react-dialog": "^1.3.2",
-    "@radix-ui/react-dropdown-menu": "^1.2.2",
+    "@radix-ui/react-dropdown-menu": "^2.2.2",
     "@radix-ui/react-hover-card": "^1.2.2",
     "@radix-ui/react-menubar": "^1.2.2",
     "@radix-ui/react-navigation-menu": "^1.4.2",
