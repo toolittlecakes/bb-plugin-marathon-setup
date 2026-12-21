@@ -1,0 +1,101 @@
+name: Publish
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: npm-publish
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      integrity: ${{ steps.package.outputs.integrity }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Install locked dependencies and BB CLI
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --prefix "$RUNNER_TEMP/bb" --ignore-scripts --no-audit --no-fund bb-app@0.52.0
+          echo "$RUNNER_TEMP/bb/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Set release version
+        run: |
+          base=$(jq -er .version package.json)
+          version="${base%.*}.$(( ${base##*.} + GITHUB_RUN_NUMBER - 1 ))"
+          npm version "$version" --no-git-tag-version --allow-same-version --ignore-scripts
+      - name: Build and test
+        run: |
+          bun run build
+          bun run typecheck
+          bun test
+          bb plugin publish --check --offline --source npm
+      - name: Pack the tested plugin
+        id: package
+        run: |
+          npm pack --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
+          jq -er '.[0] | "version=\(.version)\nintegrity=\(.integrity)"' "$RUNNER_TEMP/pack.json" >> "$GITHUB_OUTPUT"
+          mv "$(jq -er '.[0].filename' "$RUNNER_TEMP/pack.json")" plugin.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin
+          path: plugin.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      INTEGRITY: ${{ needs.build.outputs.integrity }}
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin
+      - name: Publish the verified archive through npm OIDC
+        run: |
+          test "sha512-$(openssl dgst -sha512 -binary plugin.tgz | openssl base64 -A)" = "$INTEGRITY"
+          latest=$(npm view bb-plugin-marathon-setup dist-tags.latest --prefer-online --registry=https://registry.npmjs.org/)
+          test -n "$latest"
+          if [[ "$(printf '%s\n' "$latest" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
+            echo "::error::Refusing to move latest from $latest back to $VERSION"
+            exit 1
+          fi
+          npm publish ./plugin.tgz --ignore-scripts --registry=https://registry.npmjs.org/ --tag latest
+      - name: Check the public registry
+        run: |
+          for attempt in {1..60}; do
+            if curl -fsS https://registry.npmjs.org/bb-plugin-marathon-setup/latest |
+              jq -e --arg v "$VERSION" --arg hash "$INTEGRITY" '.version == $v and .dist.integrity == $hash'; then
+              echo "Verified bb-plugin-marathon-setup@$VERSION (latest)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::npm latest does not match the tested archive for $VERSION"
+          exit 1

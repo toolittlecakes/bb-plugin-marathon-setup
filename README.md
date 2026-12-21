@@ -31,3 +31,9 @@ bb plugin publish --check
 ```
 
 Run `bun run scripts/test-portable-git.ts` on macOS or Linux for a separate network test. It downloads the native Git archive, installs twice in a temporary directory and verifies commits, local cloning and login-shell resolution.
+
+## Releases
+
+Each push to `main` queues a release in `.github/workflows/publish.yml`. Tests and packaging run without publish credentials. The separate publish job uses npm Trusted Publishing via the GitHub environment `npm`, restricted to `main`. It verifies the archive before publishing and compares the public `latest` version and integrity afterward. No npm token, local login, Git tag or version commit is needed.
+
+The version in package.json is the base for this workflow. Run 1 publishes 0.3.0, run 2 publishes 0.3.1, and so on. The patch offset is the workflow run number minus one. Failed runs can leave gaps. A rerun keeps its version, so check npm before retrying. Never retry an old unpublished run after a newer version has gone live.
