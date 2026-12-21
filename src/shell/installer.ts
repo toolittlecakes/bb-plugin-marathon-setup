@@ -26,18 +26,23 @@ import {
   isExactPinnedOpencodeVersion,
   mergePathEntries,
   resolveCodexAsset,
+  resolveDugiteAsset,
   resolveInstallPaths,
   resolveOpencodeAsset,
   resolvePortableGitAsset,
   resolvePlatformTarget,
   type VerifiedDownload,
   type InstallPaths,
+  type PosixPlatform,
+  type SupportedArch,
   type SupportedPlatform,
   type WindowsSandboxMode,
 } from "../core/platform";
 import { domainError, err, ok, type Result } from "../core/result";
 import { RUNTIME_ARTIFACTS } from "../generated/runtime-artifacts";
+import { buildShellArgs } from "./command";
 import { execCommand } from "./exec";
+import { buildGitScript, probePosixGit } from "./git";
 import { probeWindowsAdmin } from "./system-probe";
 
 export interface ProgressEvent {
@@ -264,6 +269,58 @@ async function ensureWindowsGit(
   return ok(undefined);
 }
 
+export async function ensurePosixGit(
+  paths: InstallPaths,
+  platform: PosixPlatform,
+  arch: SupportedArch,
+  report: ProgressReporter,
+  searchPath = process.env["PATH"] ?? "",
+): Promise<Result<string | undefined>> {
+  const existing = await probePosixGit(platform, paths.localBinDir, searchPath);
+  if (!existing.ok) return existing;
+  if (existing.value) return ok(existing.value.gitBinDir);
+
+  const asset = resolveDugiteAsset(platform, arch);
+  const parent = path.join(paths.homeDir, ".local", "share", "marathon-setup");
+  const dest = path.join(parent, asset.filename.replace(/\.tar\.gz$/, ""));
+  const bin = path.join(dest, "shim");
+  const script = path.join(bin, "git");
+  const link = path.join(paths.localBinDir, "git");
+  if (fs.lstatSync(link, { throwIfNoEntry: false })) {
+    return err(domainError("git.conflict", `Путь ${link} занят. Проверьте существующую ссылку на Git.`));
+  }
+  const content = buildGitScript(dest, platform);
+  if (!fs.existsSync(dest)) {
+    report({ step: "git", message: "Скачиваю и проверяю Git из GitHub Desktop…", percent: 6 });
+    fs.mkdirSync(parent, { recursive: true });
+    const stage = fs.mkdtempSync(path.join(parent, ".git-"));
+    try {
+      const archive = path.join(stage, asset.filename);
+      const downloaded = await downloadAndVerifyAsset(asset, archive);
+      if (!downloaded.ok) return downloaded;
+      report({ step: "git", message: "Устанавливаю Git для текущего пользователя…", percent: 8 });
+      const unpacked = path.join(stage, "unpacked");
+      const extracted = await extractArchive(archive, unpacked, asset.archiveKind, platform);
+      if (!extracted.ok) return extracted;
+      fs.mkdirSync(path.join(unpacked, "shim"));
+      fs.writeFileSync(path.join(unpacked, "shim", "git"), content, { mode: 0o755 });
+      fs.renameSync(unpacked, dest);
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true });
+    }
+  }
+  if (!fs.existsSync(script) || fs.readFileSync(script, "utf8") !== content) {
+    return err(domainError("git.conflict", `Проверьте содержимое ${dest}. Папка уже занята.`));
+  }
+  const check = await execCommand(script, ["--version"], { timeoutMs: 10_000 });
+  if (check.code !== 0 || check.stdout.trim() !== "git version 2.56.1") {
+    return err(domainError("git.unavailable", `Не удалось запустить Git 2.56.1. ${check.spawnError ?? check.stderr.trim()}`));
+  }
+  fs.mkdirSync(paths.localBinDir, { recursive: true });
+  fs.symlinkSync(script, link);
+  return ok(fs.realpathSync(bin));
+}
+
 export async function ensureLanguagePlugin(bb: BbPluginApi, homeDir: string): Promise<Result<void>> {
   const { plugins } = await bb.sdk.plugins.list();
   const current = plugins.find((p) => p.id === LANGUAGE_PLUGIN_ID);
@@ -450,6 +507,7 @@ export async function verifyInstalledStack(
   bb: BbPluginApi,
   paths: InstallPaths,
   platform: SupportedPlatform,
+  gitBinDir?: string,
 ): Promise<Result<void>> {
   fs.mkdirSync(paths.sandboxRootDir, { recursive: true });
   const probeRoot = fs.mkdtempSync(path.join(paths.sandboxRootDir, ".verify-probe-"));
@@ -460,6 +518,15 @@ export async function verifyInstalledStack(
     const insideFile = path.join(probeWs, "inside.txt");
     const outsideFile = path.join(probeRoot, "outside.txt");
     const env = { ...process.env, CODEX_HOME: paths.codexHomeDir };
+
+    if (platform !== "win32") {
+      const git = await execCommand(paths.codexBin, [
+        "sandbox", "-P", "ws", "-C", probeWs, "--", ...buildShellArgs("git --version", gitBinDir),
+      ], { cwd: probeWs, env, timeoutMs: 25_000 });
+      if (git.code !== 0 || !/^git version /m.test(git.stdout)) {
+        return err(domainError("verify.git", `Git недоступен из песочницы OpenCode. ${git.spawnError ?? git.stderr.trim()}`));
+      }
+    }
 
     // 1. Write inside temp workspace MUST succeed
     const writeInArgs =
@@ -537,9 +604,14 @@ export async function runFullSetup(
   const { platform, arch } = targetRes.value;
   const paths = resolveInstallPaths(os.homedir(), platform, process.env);
 
+  let gitBinDir: string | undefined;
   if (platform === "win32") {
     const git = await ensureWindowsGit(paths, arch, report);
     if (!git.ok) return git;
+  } else {
+    const git = await ensurePosixGit(paths, platform, arch, report);
+    if (!git.ok) return git;
+    gitBinDir = git.value;
   }
 
   report({ step: "language", message: "Подключаю русский интерфейс BB (Interface Language)…", percent: 10 });
@@ -631,6 +703,7 @@ export async function runFullSetup(
     paths.guardConfigPath,
     buildGuardConfigJson({
       version: 2,
+      gitBinDir,
       opencodeBin: paths.opencodeBin,
       codexBin: paths.codexBin,
       codexBinSha256,
@@ -722,7 +795,7 @@ export async function runFullSetup(
     message: "Проверяю реальную работу OS-песочницы и окружения...",
     percent: 94,
   });
-  const verifyRes = await verifyInstalledStack(bb, paths, platform);
+  const verifyRes = await verifyInstalledStack(bb, paths, platform, gitBinDir);
   if (!verifyRes.ok) return verifyRes;
 
   report({ step: "done", message: "Готово! Всё установлено, настроено и проверено.", percent: 100 });

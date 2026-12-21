@@ -1,8 +1,8 @@
 {
   "name": "bb-plugin-marathon-setup",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
-  "description": "Set up BB in Russian with OpenCode, DeepSeek and a native OS sandbox. Installs Git for Windows if missing.",
+  "description": "Set up BB in Russian with Git, OpenCode, DeepSeek and a native OS sandbox on Windows, macOS and Linux.",
   "keywords": [
     "bb-plugin",
     "opencode",
@@ -44,7 +44,7 @@
   },
   "bb": {
     "name": "Marathon Setup",
-    "description": "Настройте BB на русском, OpenCode и DeepSeek для марафона. Мастер установит Git на Windows, если его нет, и проверит защиту файлов.",
+    "description": "Настройте BB на русском, OpenCode и DeepSeek для марафона. Мастер установит Git, если его нет, и проверит защиту файлов.",
     "branding": {
       "icon": "./icon.svg"
     },

@@ -236,14 +236,17 @@ function sendJsonRpcError(id: unknown, message: string): void {
 async function main(): Promise<void> {
   const cfg = loadAndVerifyConfig();
   const extraArgs = process.argv.slice(2);
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete childEnv["BUN_BE_BUN"];
+  if (cfg.gitBinDir) {
+    childEnv["PATH"] = [cfg.gitBinDir, childEnv["PATH"]].filter(Boolean).join(path.delimiter);
+  }
 
   // Transparent passthrough for `opencode api ...` (used by BB in accept-edits/full to PATCH session permissions)
   if (extraArgs[0] === "api") {
-    const apiEnv: NodeJS.ProcessEnv = { ...process.env };
-    delete apiEnv["BUN_BE_BUN"];
     const apiChild = spawn(cfg.opencodeBin, extraArgs, {
       cwd: process.cwd(),
-      env: apiEnv,
+      env: childEnv,
       stdio: "inherit",
       windowsHide: true,
     });
@@ -276,8 +279,6 @@ async function main(): Promise<void> {
   } catch {}
   const readyFile = path.join(runtimeDir, `ready-${nonce.slice(0, 12)}.json`);
 
-  const childEnv: NodeJS.ProcessEnv = { ...process.env };
-  delete childEnv["BUN_BE_BUN"];
   delete childEnv["OPENCODE_CONFIG"];
   childEnv["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1";
   childEnv["OPENCODE_CONFIG_CONTENT"] = configContent;

@@ -264,7 +264,7 @@ function MarathonSetupPage() {
                 2. Установка и настройка системы
               </h2>
               <p className="text-xs text-muted-foreground">
-                {isWindows && "Если Git отсутствует, установим его для вашей учётной записи Windows. "}
+                Если Git отсутствует, установим его для вашей учётной записи.{" "}
                 Включим русский язык в этом окне через сторонний плагин Interface Language
                 от arzner. У него есть доступ к интерфейсу и данным BB. Также установим
                 OpenCode, песочницу Codex и включим плагины марафона.
@@ -325,13 +325,11 @@ function MarathonSetupPage() {
 
           {status && !isRunning && (
             <div className="divide-y divide-border/70 border-t border-border/70 pt-1">
-              {isWindows && (
-                <StatusRow
-                  ok={!!status.gitVersion}
-                  label="Git для Windows"
-                  detail={status.gitVersion ?? "не установлен"}
-                />
-              )}
+              <StatusRow
+                ok={!!status.gitVersion}
+                label={isWindows ? "Git для Windows" : "Git"}
+                detail={status.gitVersion ?? "не установлен"}
+              />
               <StatusRow
                 ok={status.bb.languagePluginRunning}
                 label="Interface Language"

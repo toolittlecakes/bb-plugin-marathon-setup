@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildShellArgs } from "../shell/command";
 import type { GuardConfigFile } from "../core/configs";
 import {
   buildStrictReviewerPrompt,
@@ -288,20 +289,6 @@ function formatShellResult(
   if (result.stderr.trim()) parts.push(`stderr:\n${result.stderr}`);
   if (result.truncated) parts.push("[output truncated]");
   return parts.join("\n");
-}
-
-function buildShellArgs(command: string, innerWorkdir?: string): string[] {
-  if (IS_WIN) {
-    const prefixed = innerWorkdir
-      ? `Set-Location -LiteralPath '${innerWorkdir.replace(/'/g, "''")}'; ${command}`
-      : command;
-    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", prefixed];
-  }
-  const sh = process.env["SHELL"] || "/bin/sh";
-  const prefixed = innerWorkdir
-    ? `cd -- '${innerWorkdir.replace(/'/g, "'\\''")}' && ${command}`
-    : command;
-  return [sh, "-lc", prefixed];
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -708,7 +695,7 @@ export default {
                   ? rawWorkdir
                   : path.resolve(workspaceRoot, rawWorkdir)
                 : workspaceRoot;
-              const shArgs = buildShellArgs(command);
+              const shArgs = buildShellArgs(command, cfg.gitBinDir);
               const cleanEnv = sanitizeChildEnv(process.env);
               const result = await runBoundedProcess(shArgs[0]!, shArgs.slice(1), {
                 cwd: resolvedCwd,
@@ -758,7 +745,7 @@ export default {
                   },
                 },
               });
-              const shArgs = buildShellArgs(command);
+              const shArgs = buildShellArgs(command, cfg.gitBinDir);
               const cleanEnv = sanitizeChildEnv(process.env);
               const result = await runBoundedProcess(shArgs[0]!, shArgs.slice(1), {
                 cwd: resolvedCwd,
@@ -794,7 +781,7 @@ export default {
               innerWorkdir = inspected.canonicalPath;
             }
 
-            const shArgs = buildShellArgs(command, innerWorkdir);
+            const shArgs = buildShellArgs(command, cfg.gitBinDir, innerWorkdir);
             const sandboxEnv = sanitizeChildEnv(process.env, {
               CODEX_HOME: cfg.codexHome,
             });

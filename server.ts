@@ -313,7 +313,7 @@ export default async function plugin(bb: BbPluginApi) {
             const stdout =
               [
                 `Platform: ${snapshot.platform} (${snapshot.arch})`,
-                ...(snapshot.platform === "win32" ? [`Git: ${snapshot.gitVersion ?? "not installed"}`] : []),
+                `Git: ${snapshot.gitVersion ?? "not installed"}`,
                 `Interface Language: ${snapshot.bb.languagePluginRunning ? "running" : "inactive"}`,
                 `OpenCode: ${snapshot.opencode.exactVersionMatch ? snapshot.opencode.version ?? "2.5.1" : snapshot.opencode.version ?? "not installed"}`,
                 `Codex sandbox: ${snapshot.codexSandbox.installed ? snapshot.codexSandbox.version ?? "installed" : "not installed"}${snapshot.codexSandbox.windowsMode ? ` [windows:${snapshot.codexSandbox.windowsMode}]` : ""}`,

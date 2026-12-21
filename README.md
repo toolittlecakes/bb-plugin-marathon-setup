@@ -6,7 +6,9 @@ One-click BB installer plugin for the AI Marathon: installs pinned OpenCode (`v2
 
 Use the prebuilt npm package `npm:bb-plugin-marathon-setup` in BB. Installing the wizard itself from a Git URL requires Git up front. Open **Настройка марафона**, leave the optional Go key empty for the free model and click **Установить и настроить всё**.
 
-On Windows the wizard reuses Git on PATH or installs SHA-256 checked PortableGit under `~/.local/share/marathon-setup/` and adds its `cmd` directory to the user's PATH. On macOS and Linux install Git first. No system Node.js install is required by the wizard.
+No system Git or Node.js install is required to start the npm wizard. It reuses working Git. If Git is missing, it verifies the SHA-256 digest and installs a private copy in `~/.local/share/marathon-setup/`. On Windows it adds PortableGit's `cmd` directory to the user PATH. On macOS and Linux it uses [GitHub Desktop's packaged Git](https://github.com/desktop/dugite-native/releases/tag/v2.56.1-1) for x64 or arm64, links its launcher in `~/.local/bin`, and makes it available to OpenCode, including in login shells. It leaves shell profiles alone. External terminals need `~/.local/bin` on PATH before Apple's Git stub to use that copy.
+
+On macOS a Git stub alone does not count as installed developer tools. Linux builds target Ubuntu. The wizard does not replace broken installations or overwrite an existing Git link. The portable copy remains installed until explicitly removed and has no automatic updater.
 
 The wizard ships [Interface Language 0.12.38](https://github.com/arzner/bb-plugin-i18n/tree/659a302adc933782002ff7d002be35ff7dbf7fcb) by nick8cyber and Alexander Arzner. It copies the prebundled plugin to `~/.local/share/marathon-setup/interface-language-0.12.38/` and registers this independent directory in BB. BB may download its own plugin toolchain when registering a local plugin. The local copy has no npm dependencies or automatic update channel. An existing installation from the upstream Git repository is reused. An unrelated plugin with the same ID blocks setup.
 
@@ -27,3 +29,5 @@ npm test
 npm run build
 bb plugin publish --check
 ```
+
+Run `bun run scripts/test-portable-git.ts` on macOS or Linux for a separate network test. It downloads the native Git archive, installs twice in a temporary directory and verifies commits, local cloning and login-shell resolution.

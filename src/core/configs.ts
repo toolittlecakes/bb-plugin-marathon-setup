@@ -58,6 +58,7 @@ export const MARATHON_BUILTIN_PLUGINS = [
 
 export interface GuardConfigFile {
   readonly version: 2;
+  readonly gitBinDir?: string;
   readonly opencodeBin: string;
   readonly codexBin: string;
   readonly codexBinSha256: string;

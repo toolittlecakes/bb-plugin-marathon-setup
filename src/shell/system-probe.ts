@@ -14,6 +14,7 @@ import {
   type WindowsSandboxMode,
 } from "../core/platform";
 import { execCommand } from "./exec";
+import { probePosixGit } from "./git";
 
 export interface SetupStatusSnapshot {
   readonly supported: boolean;
@@ -168,7 +169,14 @@ export async function probeSetupStatus(
 
   const target = targetResult.value;
   const paths = resolveInstallPaths(os.homedir(), target.platform, process.env);
-  const gitVersion = target.platform === "win32" ? (await probeBinaryVersion("git.exe")).version : null;
+  let gitVersion: string | null = null;
+  if (target.platform === "win32") {
+    gitVersion = (await probeBinaryVersion("git.exe")).version;
+  } else {
+    const git = await probePosixGit(target.platform, paths.localBinDir);
+    if (git.ok) gitVersion = git.value?.version ?? null;
+    else bb.log.warn(git.error.message);
+  }
 
   let opencodePath: string | null = null;
   let opencodeVersion: string | null = null;
@@ -299,7 +307,7 @@ export async function probeSetupStatus(
   }
 
   const readyForChat =
-    (target.platform !== "win32" || gitVersion !== null) &&
+    gitVersion !== null &&
     languagePluginRunning &&
     exactVersionMatch &&
     codexPath !== null &&
