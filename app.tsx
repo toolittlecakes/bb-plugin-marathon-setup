@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   definePluginApp,
-  experimental_usePluginId,
   useBbNavigate,
   useRealtime,
   useRpc,
@@ -90,7 +89,6 @@ function MarathonSetupPage() {
   const { rpc, status, loadError, refetch } = useSetupState();
   const navigate = useBbNavigate();
 
-  const pluginId = experimental_usePluginId();
   const [apiKey, setApiKey] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [elevating, setElevating] = useState(false);
@@ -100,18 +98,14 @@ function MarathonSetupPage() {
   const isRunning = status?.job.status === "running";
   const isWindows = status?.platform === "win32";
 
-  const handleInstall = async (forceReinstall = false) => {
+  const handleInstall = async (options: { forceReinstall?: boolean; apiKey?: string } = {}) => {
     setActionError(null);
     setElevateNote(null);
     try {
-      const trimmedKey = apiKey.trim();
       const reload = status?.bb.languagePluginRunning && localStorage.getItem(LANGUAGE_PREFERENCE) !== "ru";
       localStorage.setItem(LANGUAGE_PREFERENCE, "ru");
-      const { job } = await rpc.call("setup_run", {
-        ...(trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
-        forceReinstall,
-      });
-      setApiKey("");
+      const { job, started } = await rpc.call("setup_run", options);
+      if (started && options.apiKey) setApiKey("");
       if (reload) window.location.reload();
       if (job.status !== "running") refetch();
     } catch (cause) {
@@ -155,10 +149,6 @@ function MarathonSetupPage() {
     }
   };
 
-  const openExternal = (url: string) => {
-    navigate.openUrl(url);
-  };
-
   return (
     <div className="h-full overflow-y-auto p-4 md:p-6">
       <div className="mx-auto w-full max-w-2xl space-y-5">
@@ -167,8 +157,9 @@ function MarathonSetupPage() {
             Быстрая настройка марафона
           </h1>
           <p className="text-sm text-muted-foreground">
-            Начните бесплатно с DeepSeek. Мастер подключит OpenCode, настроит защиту
-            файлов и сделает OpenCode основным агентом в BB.
+            {status?.bb.hasOpencodeApiKey
+              ? "Ключ OpenCode Go сохранён в BB. Если нужно, его можно заменить внизу."
+              : "Начните бесплатно с DeepSeek. Карта и ключ для этого не нужны."}
           </p>
         </div>
 
@@ -202,77 +193,22 @@ function MarathonSetupPage() {
           </div>
         )}
 
-        {/* Step 1: OpenCode Go API key */}
-        <Card className="space-y-3 p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-0.5">
-              <h2 className="text-sm font-semibold text-foreground">
-                1. Ключ OpenCode Go (необязательно)
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                Для бесплатного старта оставьте поле пустым и переходите к шагу 2.
-              </p>
-            </div>
-            {status?.bb.hasOpencodeApiKey && (
-              <span className="shrink-0 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                Ключ сохранён
-              </span>
-            )}
-          </div>
-
-          <details className="space-y-2 text-xs text-muted-foreground">
-            <summary className="cursor-pointer">Как подключить платный OpenCode Go</summary>
-            <p>
-              1) Откройте{" "}
-              <button
-                type="button"
-                className="font-medium text-foreground underline underline-offset-2"
-                onClick={() => openExternal("https://opencode.ai/auth")}
-              >
-                opencode.ai/auth
-              </button>
-              , подключите OpenCode Go и скопируйте API-ключ.
-            </p>
-            <p>
-              2) В настройках аккаунта OpenCode включите{" "}
-              <span className="font-medium text-foreground">
-                Settings → Privacy → Regions → Global
-              </span>{" "}
-              (требуется для DeepSeek V4.1 Flash).
-            </p>
-          </details>
-
-          <Input
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder={
-              status?.bb.hasOpencodeApiKey
-                ? "Ключ уже сохранён (введите новый, только если хотите заменить)"
-                : "Вставьте API-ключ OpenCode Go (необязательно для бесплатного старта)"
-            }
-            disabled={isRunning}
-            autoComplete="off"
-          />
-        </Card>
-
-        {/* Step 2: Install & configure */}
         <Card className="space-y-4 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5">
               <h2 className="text-sm font-semibold text-foreground">
-                2. Установка и настройка системы
+                1. Установка и настройка BB
               </h2>
               <p className="text-xs text-muted-foreground">
-                Если Git отсутствует, установим его для вашей учётной записи.{" "}
-                Включим русский язык в этом окне через сторонний плагин Interface Language
-                от arzner. У него есть доступ к интерфейсу и данным BB. Также установим
-                OpenCode, песочницу Codex и включим плагины марафона.
+                Установим OpenCode, сделаем его основным агентом и настроим защиту файлов.
+                Если нет Git, добавим и его. За русский язык отвечает плагин Interface Language
+                от arzner. У него будет доступ к интерфейсу и данным BB.
               </p>
             </div>
             <div className="flex items-center gap-2">
               <Button
-                onClick={() => void handleInstall(false)}
+                variant={status?.readyForChat ? "outline" : "default"}
+                onClick={() => void handleInstall()}
                 disabled={isRunning || !status?.supported}
               >
                 <Icon
@@ -289,7 +225,7 @@ function MarathonSetupPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => void handleInstall(true)}
+                  onClick={() => void handleInstall({ forceReinstall: true })}
                 >
                   Переустановить
                 </Button>
@@ -324,7 +260,8 @@ function MarathonSetupPage() {
           )}
 
           {status && !isRunning && (
-            <div className="divide-y divide-border/70 border-t border-border/70 pt-1">
+            <details className="divide-y divide-border/70 border-t border-border/70 pt-1">
+              <summary className="cursor-pointer py-1 text-xs text-muted-foreground">Что установлено</summary>
               <StatusRow
                 ok={!!status.gitVersion}
                 label={isWindows ? "Git для Windows" : "Git"}
@@ -376,8 +313,84 @@ function MarathonSetupPage() {
                   status.bb.defaultProviderIsOpencode ? "OpenCode (acp-opencode)" : "не выбран"
                 }
               />
-            </div>
+            </details>
           )}
+        </Card>
+
+        <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div className="space-y-0.5">
+            <h2 className="text-sm font-semibold text-foreground">
+              2. Первый чат в Personal
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              Мы уже придумали первое задание. OpenCode сам проверит, на каком компьютере
+              он работает, и ответит по-русски. Чат откроется в режиме «Принятие правок».
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              onClick={() => void handleStartChat()}
+              disabled={!status?.readyForChat || isRunning || startingChat}
+            >
+              <Icon
+                name={startingChat ? "Loading" : "MessageSquarePlus"}
+                className={cn("mr-1.5 size-4", startingChat && "animate-spin")}
+              />
+              {startingChat ? "Открываю чат..." : "Открыть первый чат"}
+            </Button>
+          </div>
+        </Card>
+
+        <Card className="p-4">
+          <details className="space-y-3 text-sm">
+            <summary className="cursor-pointer font-semibold text-foreground">
+              Подключить OpenCode Go
+              <span className="ml-2 text-xs font-normal text-muted-foreground">
+                {status?.bb.hasOpencodeApiKey ? "Ключ сохранён" : "Необязательно"}
+              </span>
+            </summary>
+            <p>
+              Если бесплатной модели станет мало, можно подключить платную подписку.
+              Хотите оплатить рублями? Напишите Джину в Telegram «Хочу Go».
+            </p>
+            <ol className="list-decimal space-y-2 pl-5 text-muted-foreground">
+              <li>
+                Откройте{" "}
+                <button
+                  type="button"
+                  className="font-medium text-foreground underline underline-offset-2"
+                  onClick={() => navigate.openUrl("https://opencode.ai/console/go")}
+                >
+                  личный кабинет OpenCode
+                </button>
+                . Для DeepSeek нужен режим Settings → Privacy → Regions → Global.
+                Запросы могут обрабатываться в других странах.
+              </li>
+              <li>
+                В рабочем пространстве с активной подпиской Go откройте меню аккаунта →
+                API keys → Create API key. Назовите ключ и нажмите Create.
+              </li>
+              <li>
+                Скопируйте ключ и вставьте сюда. Ключ сохранится в переменных окружения BB
+                на этом компьютере. Никому его не отправляйте.
+              </li>
+            </ol>
+            <Input
+              type="password"
+              aria-label="Ключ OpenCode Go"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={status?.bb.hasOpencodeApiKey ? "Новый ключ для замены" : "Ключ OpenCode Go"}
+              disabled={isRunning}
+              autoComplete="off"
+            />
+            <Button
+              onClick={() => void handleInstall({ apiKey: apiKey.trim() })}
+              disabled={!apiKey.trim() || isRunning || !status?.supported}
+            >
+              {isRunning ? "Настраиваю..." : status?.readyForChat ? "Применить ключ" : "Установить с ключом"}
+            </Button>
+          </details>
         </Card>
 
         {/* Windows-only optional elevated firewall card */}
@@ -432,41 +445,6 @@ function MarathonSetupPage() {
               )}
           </Card>
         )}
-
-        {/* Step 3: Start first chat in Personal + uninstall shortcut */}
-        <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
-          <div className="space-y-0.5">
-            <h2 className="text-sm font-semibold text-foreground">
-              3. Первый чат в Personal
-            </h2>
-            <p className="text-xs text-muted-foreground">
-              Откроет приветственный чат с OpenCode в режиме Approve (OS-песочница +
-              авто-ревьювер с нативной кнопкой подтверждения при спорных действиях). Свою
-              первую папку проекта вы создадите сами на первом занятии.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              onClick={() => void handleStartChat()}
-              disabled={!status?.readyForChat || isRunning || startingChat}
-            >
-              <Icon
-                name={startingChat ? "Loading" : "MessageSquarePlus"}
-                className={cn("mr-1.5 size-4", startingChat && "animate-spin")}
-              />
-              {startingChat ? "Открываю чат..." : "Открыть первый чат"}
-            </Button>
-            {status?.readyForChat && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => navigate.experimental_toPluginManagement(pluginId)}
-              >
-                Удалить установщик
-              </Button>
-            )}
-          </div>
-        </Card>
       </div>
     </div>
   );
@@ -477,7 +455,7 @@ function SettingsShortcut() {
   return (
     <div className="flex items-center justify-between gap-3 rounded-lg border border-border p-3 text-sm">
       <span className="text-muted-foreground">
-        Откройте мастер настройки, чтобы установить или обновить OpenCode и песочницу.
+        Здесь можно настроить OpenCode или подключить платный OpenCode Go.
       </span>
       <Button size="sm" onClick={() => navigate.toPluginPanel("setup")}>
         Открыть мастер

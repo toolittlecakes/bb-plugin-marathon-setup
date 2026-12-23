@@ -4,7 +4,9 @@ One-click BB installer plugin for the AI Marathon: installs pinned OpenCode (`v2
 
 ## First run
 
-Use the prebuilt npm package `npm:bb-plugin-marathon-setup` in BB. Installing the wizard itself from a Git URL requires Git up front. Open **Настройка марафона**, leave the optional Go key empty for the free model and click **Установить и настроить всё**.
+Use the prebuilt npm package `npm:bb-plugin-marathon-setup` in BB. Installing the wizard itself from a Git URL requires Git up front. Open **Настройка марафона**, click **Установить и настроить всё**, then **Открыть первый чат**. The free model requires no key.
+
+To use a paid plan, expand **Подключить OpenCode Go**, paste your personal API key and click **Применить ключ** (or **Установить с ключом** for a fresh install). Ordinary setup preserves a saved key. Select DeepSeek Flash from OpenCode Go in a new chat. A saved key does not verify the subscription.
 
 No system Git or Node.js install is required to start the npm wizard. It reuses working Git. If Git is missing, it verifies the SHA-256 digest and installs a private copy in `~/.local/share/marathon-setup/`. On Windows it adds PortableGit's `cmd` directory to the user PATH. On macOS and Linux it uses [GitHub Desktop's packaged Git](https://github.com/desktop/dugite-native/releases/tag/v2.56.1-1) for x64 or arm64, links its launcher in `~/.local/bin`, and makes it available to OpenCode, including in login shells. It leaves shell profiles alone. External terminals need `~/.local/bin` on PATH before Apple's Git stub to use that copy.
 

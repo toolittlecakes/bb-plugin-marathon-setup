@@ -216,7 +216,9 @@ export default async function plugin(bb: BbPluginApi) {
               status: "succeeded",
               jobId,
               step: "done",
-              message: "Готово! Прокрутите до шага 3 и откройте первый чат.",
+              message: res.value.apiKeySaved
+                ? "Готово! Ключ сохранён. В новом чате выберите DeepSeek Flash из OpenCode Go."
+                : "Готово! Теперь откройте первый чат.",
               percent: 100,
               errorCode: null,
               errorMessage: null,

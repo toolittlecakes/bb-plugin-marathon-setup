@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
+import { DEFAULT_FREE_MODEL, DEFAULT_GO_MODEL } from "../src/core/configs";
 
 describe("bb-plugin-marathon-setup server contract", () => {
-  test("reports status, spawns welcome chat strictly in kind===personal, and refuses elevated on non-Windows", async () => {
+  test.each([
+    { hasKey: false, expected: DEFAULT_FREE_MODEL },
+    { hasKey: true, expected: DEFAULT_GO_MODEL },
+  ])("opens Personal in Approve mode with $expected", async ({ hasKey, expected }) => {
     let capturedSpawn: Record<string, unknown> | null = null;
     const { bb, harness } = createFakePluginHost({
       pluginId: "marathon-setup",
@@ -12,7 +16,7 @@ describe("bb-plugin-marathon-setup server contract", () => {
           machineEnvironment: async () => ({
             builtInGit: { status: "not logged in", statusMessage: "" },
             variables: [
-              { name: "OPENCODE_API_KEY", note: "Go", secret: true, value: null },
+              ...(hasKey ? [{ name: "OPENCODE_API_KEY", note: "Go", secret: true, value: null }] : []),
               { name: "OPENCODE_CONFIG_PROJECT_DISABLE", note: "Guard", secret: true, value: null },
             ],
           }),
@@ -68,7 +72,7 @@ describe("bb-plugin-marathon-setup server contract", () => {
         };
       };
       expect(status.supported).toBe(true);
-      expect(status.bb.hasOpencodeApiKey).toBe(true);
+      expect(status.bb.hasOpencodeApiKey).toBe(hasKey);
       expect(status.bb.hasProjectConfigDisable).toBe(true);
       expect(status.bb.defaultProviderIsOpencode).toBe(true);
       expect(status.bb.personalProjectFound).toBe(true);
@@ -80,6 +84,7 @@ describe("bb-plugin-marathon-setup server contract", () => {
       expect(chat).toEqual({ ok: true, threadId: "thr_welcome_1" });
       expect(capturedSpawn!["projectId"]).toBe("proj_real_personal");
       expect(capturedSpawn!["providerId"]).toBe("acp-opencode");
+      expect(capturedSpawn!["model"]).toBe(expected);
       expect(capturedSpawn!["permissionMode"]).toBe("accept-edits");
 
       if (process.platform !== "win32") {
